@@ -310,8 +310,12 @@ class MainWindow(QMainWindow):
             "core",
         )
         self.cmb_scope.addItem(
-            "🌍 Tam Oyun (Tüm 1.213 Dosya — Yan Diyaloglar & Radyo Dahil)",
+            "📖 Tüm Ana Oyun (1.213 Dosya — Yan Diyaloglar, İnternet & Radyo Dahil)",
             "full",
+        )
+        self.cmb_scope.addItem(
+            "🌍 %100 Tam Kapsam + Tüm DLC Paketleri (42 Arşiv / 1.504 Dosya — Her Şey)",
+            "full_dlc",
         )
         col1.addWidget(self.cmb_scope)
 
@@ -615,11 +619,15 @@ class MainWindow(QMainWindow):
             return
         eng = self._get_engine_for(self.active_game)
         game_dir = self.active_game.install_dir
+        include_dlc = self.cmb_scope.currentData() == "full_dlc"
         self._set_busy(True)
         self.progress_bar.setRange(0, 0)
-        self.append_log(f"--- [1/3] Dil Dosyaları Ayıklanıyor: {game_dir} ---")
+        dlc_note = " (42 Arşiv + Tüm DLC'ler Dahil)" if include_dlc else ""
+        self.append_log(f"--- [1/3] Dil Dosyaları Ayıklanıyor{dlc_note}: {game_dir} ---")
 
         def _job(log_cb: Callable[[str], None]) -> object:
+            if hasattr(eng, "extract_to_db") and eng.engine_id == "rage_gta5":
+                return eng.extract_to_db(game_dir, include_dlc=include_dlc, on_log=log_cb)
             return eng.extract_to_db(game_dir, on_log=log_cb)
 
         self._task_worker = GenericTaskWorker(_job)
