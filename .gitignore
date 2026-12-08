@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local build outputs & cached user game data/keys (never commit user's game files or keys!)
+native/bin/
+native/**/bin/
+native/**/obj/
+projects/*
+!projects/.gitkeep
+*.log
+config.studio.json
+.DS_Store
+Thumbs.db
