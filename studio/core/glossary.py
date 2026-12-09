@@ -76,8 +76,10 @@ EXACT_UI_TRANSLATIONS: Dict[str, str] = {
     "MISSION FAILED": "GÖREV BAŞARISIZ",
     "Wasted": "Öldün",
     "WASTED": "ÖLDÜN",
+    "wasted": "Öldün",
     "Busted": "Yakalandın",
     "BUSTED": "YAKALANDIN",
+    "busted": "Yakalandın",
 }
 
 
@@ -300,6 +302,7 @@ class AutoLoreGlossary:
         self.exact_map: Dict[str, str] = dict(EXACT_UI_TRANSLATIONS)
         if custom_terms:
             self.exact_map.update(custom_terms)
+        self._ci_exact_map: Dict[str, str] = {k.lower(): v for k, v in self.exact_map.items()}
 
         nouns: List[str] = []
         for key in (self.profile, "gta5", "rdr2", "resident_evil", "mafia"):
@@ -319,7 +322,13 @@ class AutoLoreGlossary:
 
     def lookup_exact(self, text: str) -> str | None:
         s = text.strip()
-        return self.exact_map.get(s)
+        direct = self.exact_map.get(s)
+        if direct is not None:
+            return direct
+        ci = self._ci_exact_map.get(s.lower())
+        if ci is not None and s.isupper():
+            return ci.upper()
+        return ci
 
     def protect_nouns(self, text: str) -> Tuple[str, List[str]]:
         """Replaces case-sensitive universe proper nouns with [[G0]], [[G1]] tokens."""

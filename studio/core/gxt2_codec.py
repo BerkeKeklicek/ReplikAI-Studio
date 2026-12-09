@@ -5,19 +5,20 @@ Binary Specification (Little-Endian):
 - Bytes 4..8   : entry_count (uint32)
 - Next N*8 B   : Index records of (key_hash: uint32, byte_offset: uint32), sorted ascending by unsigned key_hash
 - Next 4 B     : Magic b'2TXG'
-- Next 4 B     : end_offset (uint32, total byte size of file)
-- Data blob    : Null-terminated UTF-8 strings referenced by byte_offset from start of file.
+- Next 4 B     : end_offset (uint32, total byte size of file — or data blob size if detected from source)
+- Data blob    : Sequentially laid out null-terminated UTF-8 strings.
 
-Includes:
-- joaat_hash(label): Rockstar Jenkins One-At-A-Time case-insensitive uint32 hash
-- encode_turkish_font_mode(text, mode):
-    * 'efigs_safe' (Default): Preserves ö, Ö, ü, Ü, ç, Ç natively (supported by vanilla font_lib_efigs.gfx)
-      and converts ğ->g, Ğ->G, ş->s, Ş->S, ı->i, İ->I so ZERO missing-glyph '□' boxes ever appear!
-    * 'full_utf8': Preserves all UTF-8 Turkish glyphs (for custom .gfx font patches).
+CRITICAL RAGE CText INVARIANT:
+- String offsets in the index table MUST be strictly monotonically increasing:
+  offset[0] < offset[1] < ... < offset[N-1] < end_offset!
+  Because GTA5.exe calculates entry buffer spans via (next_offset - current_offset), sharing/deduplicating
+  an earlier offset for a higher hash causes an unsigned 32-bit subtraction underflow (~4.29 GB allocation)
+  and immediately crashes with ERR_MEM_EMBEDDEDALLOC_ALLOC (Out of game memory)!
 """
 
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,8 +27,6 @@ from typing import Dict, Iterable, List, Tuple
 
 GXT2_MAGIC = b"2TXG"
 
-# EFIGS vanilla font supports Latin-1 (Western European: ö, Ö, ü, Ü, ç, Ç, é, è, ñ, ß, etc.)
-# Only Latin-Extended-A Turkish letters (ğ, Ğ, ş, Ş, ı, İ) and smart typography need clean fallback.
 _EFIGS_SAFE_TABLE = str.maketrans(
     {
         "ğ": "g",
@@ -52,6 +51,15 @@ _EFIGS_SAFE_TABLE = str.maketrans(
         "\u00a0": " ",
     }
 )
+
+_LEFTOVER_TOKEN_RE = re.compile(r"\[\[?\s*(?:#RPLK#|#NL#|[TG]\d+)\s*\]?\]", re.IGNORECASE)
+_TILDE_TAG_RE = re.compile(r"~([^~]*)~")
+_RUNTIME_PARAM_RE = re.compile(r"~(?:1|a)~")
+
+_KNOWN_SAFE_RAGE_TAGS = {
+    "s", "w", "y", "r", "b", "g", "o", "p", "m", "u", "c", "q", "l", "t", "v",
+    "n", "z", "h", "bold", "italic", "ex_r*",
+}
 
 
 @dataclass
@@ -80,6 +88,74 @@ def encode_turkish_for_rage(text: str, font_mode: str = "efigs_safe") -> str:
     if font_mode == "full_utf8":
         return text
     return text.translate(_EFIGS_SAFE_TABLE)
+
+
+def sanitize_rage_translation(orig_text: str, candidate_text: str) -> str:
+    """Validates and sanitizes a translated string against original RAGE CText invariants."""
+    if not candidate_text or candidate_text == orig_text:
+        return orig_text
+
+    cleaned = candidate_text.replace("\x00", "").replace("\r", "")
+    cleaned = _LEFTOVER_TOKEN_RE.sub("", cleaned).strip()
+    if not cleaned:
+        return orig_text
+
+    # 1. Guard C++ CText format specifiers (~1~ = integer, ~a~ = string pointer)
+    orig_params = _RUNTIME_PARAM_RE.findall(orig_text)
+    cand_params = _RUNTIME_PARAM_RE.findall(cleaned)
+    if orig_params != cand_params:
+        return orig_text
+
+    # 2. Guard all ~tag~ tokens
+    orig_tags = set(_TILDE_TAG_RE.findall(orig_text))
+
+    def _check_tilde_tag(m: re.Match) -> str:
+        inner = m.group(1)
+        if inner in orig_tags or inner.lower() in _KNOWN_SAFE_RAGE_TAGS:
+            return m.group(0)
+        if inner.startswith(("INPUT_", "BLIP_", "HUD_COLOUR_", "HC_")) and re.fullmatch(r"[A-Za-z0-9_]+", inner):
+            return m.group(0)
+        return inner
+
+    cleaned = _TILDE_TAG_RE.sub(_check_tilde_tag, cleaned)
+
+    # 3. Ensure balanced even number of '~' characters
+    if cleaned.count("~") % 2 != 0:
+        valid_spans = [m.span() for m in re.finditer(r"~[A-Za-z0-9_*]+~", cleaned)]
+        cleaned = "".join(
+            ch for idx, ch in enumerate(cleaned)
+            if ch != "~" or any(st <= idx < en for st, en in valid_spans)
+        )
+        if cleaned.count("~") % 2 != 0:
+            return orig_text
+
+    # 4. Guard HTML/Scaleform angle brackets (<C>...</C>, <font ...>)
+    if cleaned.count("<") != cleaned.count(">"):
+        return orig_text
+
+    # 5. Guard against runaway MT hallucinations
+    max_allowed_chars = max(int(len(orig_text) * 2.2) + 48, 160)
+    if len(cleaned) > max_allowed_chars:
+        return orig_text
+
+    return cleaned
+
+
+def detect_gxt2_second_header_is_relative(orig_raw: bytes) -> bool:
+    """Inspects an original Rockstar .gxt2 binary to check if second 2TXG uint32 is relative data size."""
+    if len(orig_raw) < 16 or orig_raw[:4] != GXT2_MAGIC:
+        return False
+    (count,) = struct.unpack_from("<I", orig_raw, 4)
+    table_end = 8 + count * 8
+    if len(orig_raw) < table_end + 8:
+        return False
+    (second_val,) = struct.unpack_from("<I", orig_raw, table_end + 4)
+    data_start = table_end + 8
+    if second_val == len(orig_raw):
+        return False
+    if second_val == (len(orig_raw) - data_start):
+        return True
+    return False
 
 
 def parse_gxt2_bytes(data: bytes) -> List[Gxt2Entry]:
@@ -125,11 +201,13 @@ def parse_gxt2_file(path: Path | str) -> List[Gxt2Entry]:
 def build_gxt2_bytes(
     entries: Iterable[Tuple[int, str] | Gxt2Entry],
     font_mode: str = "efigs_safe",
-    deduplicate_strings: bool = True,
+    deduplicate_strings: bool = False,
+    relative_second_size: bool = False,
 ) -> bytes:
     """Compiles (key_hash, text) pairs into a binary Rockstar RAGE .gxt2 file.
 
-    Entries are strictly sorted by unsigned 32-bit key_hash as required by GTA5.exe binary search!
+    IMPORTANT: deduplicate_strings defaults to False so offsets are STRICTLY monotonically
+    increasing (preventing unsigned 32-bit offset-delta underflow in GTA5.exe CText loader!).
     """
     normalized_map: Dict[int, str] = {}
     for item in entries:
@@ -159,7 +237,14 @@ def build_gxt2_bytes(
             string_pool.extend(encoded)
         records.append((kh, abs_offset))
 
+    if not deduplicate_strings and len(records) > 1:
+        for i in range(len(records) - 1):
+            if records[i + 1][1] <= records[i][1]:
+                raise AssertionError("GXT2 offset monotonicity invariant violated!")
+
     total_size = data_start + len(string_pool)
+    second_header_u32 = len(string_pool) if relative_second_size else total_size
+
     out = bytearray(total_size)
     out[0:4] = GXT2_MAGIC
     struct.pack_into("<I", out, 4, count)
@@ -170,9 +255,81 @@ def build_gxt2_bytes(
         pos += 8
 
     out[pos : pos + 4] = GXT2_MAGIC
-    struct.pack_into("<I", out, pos + 4, total_size)
+    struct.pack_into("<I", out, pos + 4, second_header_u32)
     out[data_start:] = string_pool
     return bytes(out)
+
+
+def build_budget_capped_gxt2_bytes(
+    orig_entries: List[Gxt2Entry],
+    translated_by_hash: Dict[int, str],
+    font_mode: str = "efigs_safe",
+    max_bytes: int = 0,
+    orig_raw: bytes | None = None,
+) -> Tuple[bytes, bool]:
+    """Compiles sanitized, strictly-monotonic-offset GXT2 bytes within max_bytes budget."""
+    rel_mode = detect_gxt2_second_header_is_relative(orig_raw) if orig_raw else False
+    sanitized_pairs: List[Tuple[int, str, str]] = []
+    any_changed = False
+
+    for e in orig_entries:
+        cand = translated_by_hash.get(e.key_hash)
+        safe_tr = sanitize_rage_translation(e.text, cand) if cand else e.text
+        if safe_tr != e.text:
+            any_changed = True
+        sanitized_pairs.append((e.key_hash, e.text, safe_tr))
+
+    if not any_changed:
+        return b"", False
+
+    compiled = build_gxt2_bytes(
+        [(kh, tr) for kh, _, tr in sanitized_pairs],
+        font_mode=font_mode,
+        deduplicate_strings=False,
+        relative_second_size=rel_mode,
+    )
+    if max_bytes <= 0 or len(compiled) <= max_bytes:
+        return compiled, True
+
+    revert_candidates: List[Tuple[int, int, int]] = []
+    for idx, (_kh, orig_t, tr_t) in enumerate(sanitized_pairs):
+        if tr_t == orig_t:
+            continue
+        enc_orig = encode_turkish_for_rage(orig_t, font_mode).encode("utf-8")
+        enc_tr = encode_turkish_for_rage(tr_t, font_mode).encode("utf-8")
+        delta = len(enc_tr) - len(enc_orig)
+        if delta > 0:
+            tier = 0 if len(orig_t) >= 180 else (1 if len(orig_t) >= 85 else 2)
+            revert_candidates.append((tier, -delta, idx))
+
+    revert_candidates.sort()
+    if not revert_candidates:
+        return compiled, True
+
+    lo, hi = 1, len(revert_candidates)
+    best_bytes: bytes | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        reverted_indices = {revert_candidates[i][2] for i in range(mid)}
+        trial_entries = [
+            (kh, orig_t if i in reverted_indices else tr_t)
+            for i, (kh, orig_t, tr_t) in enumerate(sanitized_pairs)
+        ]
+        trial_raw = build_gxt2_bytes(
+            trial_entries,
+            font_mode=font_mode,
+            deduplicate_strings=False,
+            relative_second_size=rel_mode,
+        )
+        if len(trial_raw) <= max_bytes:
+            best_bytes = trial_raw
+            hi = mid - 1
+        else:
+            lo = mid + 1
+
+    if best_bytes is not None:
+        return best_bytes, True
+    return compiled, True
 
 
 def write_gxt2_file(
@@ -180,7 +337,7 @@ def write_gxt2_file(
     entries: Iterable[Tuple[int, str] | Gxt2Entry],
     font_mode: str = "efigs_safe",
 ) -> int:
-    raw = build_gxt2_bytes(entries, font_mode=font_mode)
+    raw = build_gxt2_bytes(entries, font_mode=font_mode, deduplicate_strings=False)
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(raw)

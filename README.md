@@ -98,6 +98,9 @@ Her oyun stüdyosu metinlerini farklı bir ikili (binary) formatta paketler. Rep
   - *Story Mode $\rightarrow$ Hikaye Modu*, *Settings $\rightarrow$ Ayarlar*, *Brief $\rightarrow$ Diyalog Geçmişi*, *Key Bindings $\rightarrow$ Tuş Atamaları* gibi standart oyun menüsü terimlerini sıfır gecikmeyle profesyonel karşılıklarıyla eşler.
 - **🔤 Kutucuksuz (`□`) Türkçe Karakter & Font Uyumluluk Modu:**
   - Yerleşik Avrupa (`EFIGS`) fontu kullanan oyunlarda `ö, Ö, ü, Ü, ç, Ç` harflerini doğal UTF-8 olarak korurken yalnızca fontta bulunmayan glifleri (`ğ, ş, ı, İ`) temiz şekilde dönüştüren **Güvenli EFIGS Koruması** sayesinde özel `.gfx/.swf` font dosyası yamalamaya gerek kalmadan ekranda **sıfır bozuk kutucuk** garantisi verir. Tam Türkçe font destekli oyunlar için **Tam UTF-8** modu tek tıkla seçilebilir.
+- **🛡️ Çökmesiz Bellek & İkili Tablo Kalkanı (`Memory-Safe Binary Compiler`):**
+  - Oyun motorlarının C++ bellek ayırıcılarında (`EmbeddedAlloc` / `CText`) taşma oluşmaması için ikili `.gxt2` tablolarında **kesin artan (monotonik) offset dizilimi** (`offset[i+1] > offset[i]`) ve dinamik C++ yığın parametrelerinin (`~1~` tam sayı / `~a~` metin işaretçisi) birebir sıra doğrulaması uygulanır.
+  - Alt arşivler (`american_rel.rpf`) ölü blok boşlukları kalmayacak şekilde sıfırdan (**defragmented**) ve ham tablo düzeniyle inşa edilip diske yazılmadan önce kendi kendini kriptografik olarak doğrular; geçici derleme işlemleri bulut senkronizasyon (OneDrive vb.) klasörlerini yormamak için `%TEMP%` üzerinde izole yürütülür.
 - **✏️ Canlı CAT Metin Editörü & İnsan Düzenleme Koruması:**
   - Binlerce oyun repliği içinde kelime, dosya adı veya `0xHASH` araması yapabilirsiniz.
   - Tabloda çift tıklayarak kendi düzelttiğiniz satırlar `human_edited` olarak işaretlenir ve sonraki toplu yapay zeka çevirilerinde **asla üzerine yazılmaz**. Çevirilerinizi `.json` olarak dışa/içe aktarabilirsiniz.

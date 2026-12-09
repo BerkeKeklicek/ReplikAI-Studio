@@ -20,6 +20,7 @@ NATIVE_DIR = STUDIO_ROOT / "native"
 RAGE_CLI_PROJECT = NATIVE_DIR / "RageRpfCli" / "RageRpfCli.csproj"
 RAGE_CLI_OUT_DIR = NATIVE_DIR / "bin" / "RageRpfCli"
 RAGE_CLI_EXE = RAGE_CLI_OUT_DIR / "RageRpfCli.exe"
+RAGE_CLI_DLL = RAGE_CLI_OUT_DIR / "RageRpfCli.dll"
 
 MODS_CPP_SRC = NATIVE_DIR / "ModsRedirector" / "dinput8_redirector.cpp"
 MODS_DLL_OUT = NATIVE_DIR / "bin" / "dinput8.dll"
@@ -48,9 +49,21 @@ def find_vcvars64() -> Optional[Path]:
     return None
 
 
+def _is_rage_cli_stale() -> bool:
+    if not RAGE_CLI_EXE.exists() or not RAGE_CLI_DLL.exists():
+        return True
+    dll_mtime = RAGE_CLI_DLL.stat().st_mtime
+    src_dir = RAGE_CLI_PROJECT.parent
+    for pattern in ("*.cs", "*.csproj"):
+        for src_file in src_dir.glob(pattern):
+            if src_file.stat().st_mtime > dll_mtime:
+                return True
+    return False
+
+
 def ensure_rage_cli_built(force: bool = False) -> Path:
-    """Ensures RageRpfCli.exe is compiled locally from open-source C# files."""
-    if RAGE_CLI_EXE.exists() and not force:
+    """Ensures RageRpfCli.exe is compiled locally and up-to-date with open-source C# files."""
+    if not force and not _is_rage_cli_stale():
         return RAGE_CLI_EXE
 
     dotnet = find_dotnet_exe()
@@ -64,6 +77,7 @@ def ensure_rage_cli_built(force: bool = False) -> Path:
     cmd = [
         str(dotnet),
         "build",
+        "--no-incremental",
         str(RAGE_CLI_PROJECT),
         "-c",
         "Release",

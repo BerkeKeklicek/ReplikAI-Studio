@@ -12,10 +12,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from studio.core.glossary import AutoLoreGlossary
 from studio.core.gxt2_codec import (
     Gxt2Entry,
+    build_budget_capped_gxt2_bytes,
     build_gxt2_bytes,
     encode_turkish_for_rage,
     joaat_hash,
     parse_gxt2_bytes,
+    sanitize_rage_translation,
 )
 from studio.core.locres_codec import (
     LocresEntry,
@@ -56,6 +58,40 @@ def test_gxt2_binary_roundtrip_and_efigs_turkish_encoding() -> None:
 def test_full_utf8_mode_keeps_all_turkish_letters() -> None:
     txt = "Şükrü ağabey ışığı açtı, gökyüzü çok güzel görünüyor."
     assert encode_turkish_for_rage(txt, font_mode="full_utf8") == txt
+
+
+def test_sanitize_rage_translation_and_byte_budget_cap() -> None:
+    # Swapped ~1~ (int) and ~a~ (const char*) must safely fall back to orig to prevent CText crash
+    orig_fmt = "Pay $~1~ to ~a~ now."
+    bad_swapped = "~a~ kisisine simdi $~1~ ode."
+    assert sanitize_rage_translation(orig_fmt, bad_swapped) == orig_fmt
+
+    good_same_order = "$~1~ tutarini ~a~ kisisine ode."
+    assert sanitize_rage_translation(orig_fmt, good_same_order) == good_same_order
+
+    # Budget cap must keep compiled size <= vanilla byte budget while keeping short UI lines Turkish
+    orig_entries = [
+        Gxt2Entry(0x10, "Story Mode"),
+        Gxt2Entry(0x20, "Settings"),
+        Gxt2Entry(0x30, "A" * 240),
+    ]
+    vanilla_raw = build_gxt2_bytes(orig_entries)
+    tr_map = {
+        0x10: "Hikaye Modu",
+        0x20: "Ayarlar",
+        0x30: "Çok uzun çevrilmiş çevrimiçi sözleşme açıklaması " * 9,
+    }
+    capped_raw, changed = build_budget_capped_gxt2_bytes(
+        orig_entries=orig_entries,
+        translated_by_hash=tr_map,
+        font_mode="efigs_safe",
+        max_bytes=len(vanilla_raw),
+    )
+    assert changed is True
+    assert len(capped_raw) <= len(vanilla_raw)
+    parsed = {e.key_hash: e.text for e in parse_gxt2_bytes(capped_raw)}
+    assert parsed[0x10] == "Hikaye Modu"
+    assert parsed[0x20] == "Ayarlar"
 
 
 def test_tag_locker_preserves_and_repairs_rage_and_ue_tags() -> None:

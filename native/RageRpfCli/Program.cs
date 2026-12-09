@@ -501,6 +501,108 @@ namespace RageRpfCli
             }
         }
 
+        private static void CopyDirectoryClean(
+            RpfFile srcRpf,
+            Stream srcRawStream,
+            RpfDirectoryEntry srcDir,
+            RpfDirectoryEntry dstDir,
+            Dictionary<string, byte[]> patchedGxtMap,
+            ref int patchedFilesCount)
+        {
+            if (srcDir.Files != null)
+            {
+                foreach (var fe in srcDir.Files.OrderBy(f => f.Name, StringComparer.Ordinal))
+                {
+                    byte[] payload;
+                    if (patchedGxtMap.TryGetValue(fe.NameLower, out byte[] patchedBytes))
+                    {
+                        payload = patchedBytes;
+                        patchedFilesCount++;
+                    }
+                    else if (fe is RpfBinaryFileEntry)
+                    {
+                        payload = srcRpf.ExtractFile(fe);
+                        if (payload == null)
+                            throw new InvalidDataException($"Failed to extract binary entry {fe.Name} from clean backup.");
+                    }
+                    else
+                    {
+                        long len = fe.GetFileSize();
+                        payload = new byte[len];
+                        srcRawStream.Position = srcRpf.StartPos + ((long)fe.FileOffset * 512L);
+                        int read = 0;
+                        while (read < payload.Length)
+                        {
+                            int n = srcRawStream.Read(payload, read, payload.Length - read);
+                            if (n <= 0) break;
+                            read += n;
+                        }
+                    }
+
+                    RpfFile.CreateFile(dstDir, fe.Name, payload, overwrite: true);
+                }
+            }
+
+            if (srcDir.Directories != null)
+            {
+                foreach (var sub in srcDir.Directories.OrderBy(d => d.Name, StringComparer.Ordinal))
+                {
+                    var createdSub = RpfFile.CreateDirectory(dstDir, sub.Name);
+                    CopyDirectoryClean(srcRpf, srcRawStream, sub, createdSub, patchedGxtMap, ref patchedFilesCount);
+                }
+            }
+        }
+
+        private static byte[] BuildDefragmentedChildRpf(
+            string tempSubDir,
+            string childName,
+            byte[] vanillaChildBytes,
+            Dictionary<string, byte[]> patchedGxtMap,
+            ref int patchedFilesTotal)
+        {
+            string srcDir = Path.Combine(tempSubDir, "src");
+            string dstDir = Path.Combine(tempSubDir, "dst");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(dstDir);
+
+            // File name MUST equal childName (e.g. american_rel.rpf) for NG TOC key derivation!
+            string srcChildPath = Path.Combine(srcDir, childName);
+            string dstChildPath = Path.Combine(dstDir, childName);
+            File.WriteAllBytes(srcChildPath, vanillaChildBytes);
+
+            var srcChild = new RpfFile(srcChildPath, childName);
+            srcChild.ScanStructure(null, err => throw new InvalidDataException("Backup child RPF scan error: " + err));
+
+            var dstChild = RpfFile.CreateNew(dstDir, childName, srcChild.Encryption);
+            using (var srcStream = File.OpenRead(srcChildPath))
+            {
+                CopyDirectoryClean(srcChild, srcStream, srcChild.Root, dstChild.Root, patchedGxtMap, ref patchedFilesTotal);
+            }
+
+            // Self-verify rebuilt NG archive before touching any game file
+            var verifyChild = new RpfFile(dstChildPath, childName);
+            verifyChild.ScanStructure(null, err => throw new InvalidDataException("Rebuilt child RPF NG verification failed: " + err));
+            long diskLen = new FileInfo(dstChildPath).Length;
+            if (diskLen != verifyChild.FileSize)
+                throw new InvalidDataException($"Rebuilt child RPF size mismatch: disk={diskLen}, header={verifyChild.FileSize}");
+
+            foreach (var binEntry in verifyChild.AllEntries.OfType<RpfBinaryFileEntry>())
+            {
+                if (binEntry.FileSize > 0 && binEntry.FileSize >= binEntry.FileUncompressedSize)
+                    throw new InvalidDataException($"Invalid compressed entry {binEntry.Name}: comp={binEntry.FileSize} >= uncomp={binEntry.FileUncompressedSize}");
+            }
+
+            var sampleGxt = verifyChild.AllEntries.OfType<RpfBinaryFileEntry>().FirstOrDefault(e => e.NameLower.EndsWith(".gxt2"));
+            if (sampleGxt != null)
+            {
+                byte[] checkBytes = verifyChild.ExtractFile(sampleGxt);
+                if (checkBytes == null || checkBytes.Length < 16 || BitConverter.ToUInt32(checkBytes, 0) != 0x47585432u)
+                    throw new InvalidDataException($"GXT2 roundtrip header check failed inside {childName}/{sampleGxt.Name}");
+            }
+
+            return File.ReadAllBytes(dstChildPath);
+        }
+
         private static int RunInjectLang(string[] args)
         {
             if (args.Length < 5)
@@ -611,26 +713,30 @@ namespace RageRpfCli
                         baseChildBytes = File.ReadAllBytes(bakFullPath);
                     }
 
-                    // Rebuild child RPF (e.g. american_rel.rpf) cleanly in temp directory with exact same file name for NG key derivation!
+                    // Rebuild child RPF (e.g. american_rel.rpf) cleanly from scratch (0 dead holes, no deflate underflow!)
                     string tempSubDir = Path.Combine(tempWorkRoot, arch.ArchiveId);
                     Directory.CreateDirectory(tempSubDir);
-                    string tempChildPath = Path.Combine(tempSubDir, childRpf.Name);
-                    File.WriteAllBytes(tempChildPath, baseChildBytes);
 
-                    var standaloneChild = new RpfFile(tempChildPath, childRpf.Name);
-                    standaloneChild.ScanStructure(null, err => Console.Error.WriteLine("[WARN] " + err));
-
+                    var patchedMap = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
                     foreach (string gxtFile in patchedGxtFiles)
                     {
-                        string gxtName = Path.GetFileName(gxtFile);
-                        byte[] gxtData = File.ReadAllBytes(gxtFile);
-                        RpfFile.CreateFile(standaloneChild.Root, gxtName, gxtData, overwrite: true);
-                        patchedFilesTotal++;
+                        string gxtNameLower = Path.GetFileName(gxtFile).ToLowerInvariant();
+                        patchedMap[gxtNameLower] = File.ReadAllBytes(gxtFile);
                     }
 
-                    byte[] rebuiltChildBytes = File.ReadAllBytes(tempChildPath);
+                    byte[] rebuiltChildBytes = BuildDefragmentedChildRpf(
+                        tempSubDir,
+                        childRpf.Name,
+                        baseChildBytes,
+                        patchedMap,
+                        ref patchedFilesTotal
+                    );
                     RpfDirectoryEntry parentDir = childRpf.ParentFileEntry.Parent;
                     RpfFile.CreateFile(parentDir, childRpf.Name, rebuiltChildBytes, overwrite: true);
+
+                    // Verify outer RPF NG header integrity immediately after write
+                    var verifyOuter = new RpfFile(targetOuterPath, targetRelPath);
+                    verifyOuter.ScanStructure(null, err => throw new InvalidDataException("Outer RPF NG verification failed: " + err));
                     patchedArchives++;
                 }
             }
@@ -689,6 +795,7 @@ namespace RageRpfCli
                     var langChildren = new List<RpfFile>();
                     FindAmericanChildRpfs(outerRpf, langChildren);
                     var childRpf = langChildren.FirstOrDefault(c =>
+                        string.Equals(c.Path, item.ChildRpfInternalPath, StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(c.Name, item.ChildRpfName, StringComparison.OrdinalIgnoreCase));
 
                     if (childRpf != null && childRpf.ParentFileEntry != null)

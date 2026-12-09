@@ -16,11 +16,18 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from studio.core.gxt2_codec import Gxt2Entry, parse_gxt2_file, write_gxt2_file
+from studio.core.gxt2_codec import (
+    Gxt2Entry,
+    build_budget_capped_gxt2_bytes,
+    parse_gxt2_file,
+    write_gxt2_file,
+)
 from studio.core.native_builder import STUDIO_ROOT, ensure_rage_cli_built, try_build_mods_redirector
 from studio.core.project_db import ProjectDatabase
 from studio.engines.base_engine import BasePatchEngine, DetectedGame
@@ -31,28 +38,45 @@ PROJECTS_DIR = STUDIO_ROOT / "projects"
 # Story mode + global menu/HUD/phone prefixes prioritized first during translation
 _CORE_GTA5_FILE_PREFIXES = (
     "global",
-    "prol",     # Prologue (North Yankton opening!)
-    "arm1",     # Franklin and Lamar
-    "arm2",     # Repossession
-    "arm3",     # Complications (Simeon / Michael)
-    "fam",      # Father/Son, Marriage Counseling, Friend Request, Fame or Shame, Reuniting the Family
-    "lam",      # Lamar Down, Chop
-    "trev",     # Mr. Philips, Trevor Philips Industries, Nervous Ron, Friends Reunited
-    "mic",      # Michael missions, Meltdown, Monkey Business
-    "fra",      # Franklin missions
-    "les",      # Lester assassination & heist prep
-    "fbi",      # FIB missions (Dead Man Walking, Three's Company, By the Book, Bureau Raid)
-    "jewel",    # Casing the Jewel Store / The Jewel Store Job
-    "jh",       # Jewel Heist
-    "dh",       # Docks / Merryweather Heist
-    "rbh",      # Paleto Score
-    "ah",       # Agency / Bureau Heist
-    "big",      # The Big Score (Union Depository)
-    "fin",      # Finale A / B / C (The Third Way!)
-    "car",      # Car steal / Devin Weston
-    "sol",      # Solomon Richards
+    "pro",      # prolog.gxt2 + proaud.gxt2 (Prologue opening & dialogues!)
+    "arm",      # arm1/arm2/arm3 + arm1aud/arm3aud (Franklin & Lamar, Simeon)
+    "fam",      # Family missions + fam1aud..fam6aud
+    "lam",      # Lamar
+    "lem",      # lem1.gxt2 + lem1aud.gxt2 (Lamar missions!)
+    "trev",     # Trevor mission objectives
+    "trv",      # trv3aud/trv5aud (Trevor spoken dialogues!)
+    "mic",      # Michael missions
+    "mch",      # mch1aud/mch2aud (Michael spoken dialogues!)
+    "melt",     # Meltdown mission dialogues
+    "fra",      # Franklin missions (fran1, fran2)
+    "fkn",      # fkn0aud/fkn1aud (Franklin dialogues)
+    "les",      # Lester missions
+    "fbi",      # FIB missions + fbi1aud..fbi5aau
+    "fib",      # fibp1au/fibp2au
+    "jewel",    # Jewel Store
+    "jh",       # Jewel Heist + jhaud/jhfaud
+    "jp",       # Jewel Prep dialogues
+    "dh",       # Docks / Merryweather Heist + dhfaud
+    "dock",     # dockh1/dockp1
+    "rbh",      # Paleto Score + rbh2aud
+    "rh",       # Rural/Paleto Heist dialogues (rhfaud, rhpaud)
+    "ah",       # Agency / Bureau Heist + ah3baud/ahfaud
+    "fh",       # Finale Big Score dialogues (fh1aud, fhfaud)
+    "bs",       # Big Score prep dialogues (bs2baud, bspraau)
+    "big",      # The Big Score
+    "fin",      # Finale A / B / C (fin1aud, fin2aud, finale1, finc1au)
+    "car",      # Devin Weston car thefts
+    "sol",      # Solomon Richards (sol1aud..sol5aud)
     "mar",      # Martin Madrazo
-    "ton",      # Tonya towing
+    "ton",      # Tonya towing (tow, towaud)
+    "tow",      # Towing subtitles
+    "chop",     # Chop mission (chop_au.gxt2)
+    "shrink",   # Dr. Friedlander therapy
+    "shaud",    # Therapist audio subtitles
+    "ems",      # 911 Emergency Call (Police / Ambulance / Fire dispatch!)
+    "tax",      # Taxi & Downtown Cab Co. phone calls (taxi.gxt2, taxisau.gxt2)
+    "txm",      # Taxi mission dialogues (txm1aud..txm12au)
+    "chat",     # Phone chat call audio (chatcau.gxt2)
     "str",      # Strangers and Freaks
     "cell",     # Cellphone / SMS / Calls
     "email",    # In-game Email & Lifeinvader
@@ -227,6 +251,17 @@ class RageGta5Engine(BasePatchEngine):
             raise RuntimeError("Önce '1. Dil Dosyalarını Ayıkla' adımını çalıştırmalısınız.")
 
         db = self.get_db(game_dir)
+        # Auto-heal iconic lowercase banner terms (e.g. 'wasted' -> 'Öldün') if not manually edited
+        db.apply_translations_by_source(
+            [
+                ("wasted", "Öldün", "glossary"),
+                ("Wasted", "Öldün", "glossary"),
+                ("WASTED", "ÖLDÜN", "glossary"),
+                ("busted", "Yakalandın", "glossary"),
+                ("Busted", "Yakalandın", "glossary"),
+                ("BUSTED", "YAKALANDIN", "glossary"),
+            ]
+        )
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         global_tr_map = db.get_global_hash_translation_map()
 
@@ -239,76 +274,86 @@ class RageGta5Engine(BasePatchEngine):
                 f"({font_mode}) derleniyor..."
             )
 
-        patched_by_arch = patched_dir / "by_archive"
-        patched_by_arch.mkdir(parents=True, exist_ok=True)
-        (patched_dir / "manifest.json").write_text(
-            manifest_path.read_text(encoding="utf-8"),
-            encoding="utf-8",
-        )
-
-        compiled_files = 0
-        for arch in manifest.get("Archives", []):
-            arch_id = arch["ArchiveId"]
-            src_arch_dir = extracted_dir / "by_archive" / arch_id
-            dst_arch_dir = patched_by_arch / arch_id
-            if not src_arch_dir.exists():
-                continue
-            dst_arch_dir.mkdir(parents=True, exist_ok=True)
-
-            file_cache: Dict[str, Dict[int, str]] = {}
-            for src_gxt in sorted(src_arch_dir.glob("*.gxt2")):
-                fn = src_gxt.name.lower()
-                if fn not in file_cache:
-                    file_cache[fn] = db.get_file_translation_map(fn)
-                fn_map = file_cache[fn]
-
-                orig_entries = parse_gxt2_file(src_gxt)
-                patched_entries: List[Gxt2Entry] = []
-                changed = False
-                for e in orig_entries:
-                    new_txt = fn_map.get(e.key_hash) or global_tr_map.get(e.key_hash) or e.text
-                    if new_txt != e.text:
-                        changed = True
-                    patched_entries.append(Gxt2Entry(key_hash=e.key_hash, text=new_txt))
-
-                if changed:
-                    write_gxt2_file(dst_arch_dir / fn, patched_entries, font_mode=font_mode)
-                    compiled_files += 1
-
-        if install_mode == "mods":
-            dll_path, dll_msg = try_build_mods_redirector()
-            if on_log:
-                on_log(f"[Mods Yönlendirici] {dll_msg}")
-            if dll_path is None:
-                if on_log:
-                    on_log(
-                        "[Bilgi] C++ derleyicisi kurulu olmadığı için güvenli Sıfır-DLL Doğrudan NG + "
-                        "SHA-256 Otomatik Yedek moduna geçiliyor..."
-                    )
-                install_mode = "direct"
-            else:
-                import shutil
-                shutil.copy2(dll_path, game_dir / "dinput8.dll")
-                (game_dir / "replikai_mods.marker").write_text("ReplikAI Studio", encoding="utf-8")
-
-        if on_log:
-            on_log(
-                f"[RPF7 NG Paketleyici] {compiled_files} güncellenmiş .gxt2 dosyası orijinal RPF7 NG "
-                f"şifrelemesiyle paketleniyor (ilk yedek otomatik alınıyor)..."
+        # Stage transient compiled .gxt2 files in %TEMP% (outside OneDrive) so OneDrive never
+        # triggers bulk-delete cloud sync warnings or wastes upload bandwidth!
+        staging_root = Path(tempfile.mkdtemp(prefix="ReplikAI_Gxt2Stage_"))
+        try:
+            patched_by_arch = staging_root / "by_archive"
+            patched_by_arch.mkdir(parents=True, exist_ok=True)
+            (staging_root / "manifest.json").write_text(
+                manifest_path.read_text(encoding="utf-8"),
+                encoding="utf-8",
             )
 
-        inject_res = self._run_cli(
-            [
-                "inject-lang",
-                str(game_dir),
-                str(patched_dir),
-                str(paths["backups"]),
-                str(paths["keys"]),
-                "--mode",
-                install_mode,
-            ],
-            on_log=on_log,
-        )
+            compiled_files = 0
+            for arch in manifest.get("Archives", []):
+                arch_id = arch["ArchiveId"]
+                src_arch_dir = extracted_dir / "by_archive" / arch_id
+                dst_arch_dir = patched_by_arch / arch_id
+                if not src_arch_dir.exists():
+                    continue
+                dst_arch_dir.mkdir(parents=True, exist_ok=True)
+
+                file_cache: Dict[str, Dict[int, str]] = {}
+                for src_gxt in sorted(src_arch_dir.glob("*.gxt2")):
+                    fn = src_gxt.name.lower()
+                    if fn not in file_cache:
+                        merged_lookup = dict(global_tr_map)
+                        merged_lookup.update(db.get_file_translation_map(fn))
+                        file_cache[fn] = merged_lookup
+                    fn_map = file_cache[fn]
+
+                    orig_raw_bytes = src_gxt.read_bytes()
+                    orig_entries = parse_gxt2_file(src_gxt)
+                    # All 4GB underflow bugs (non-monotonic deduplicated offsets & deflate underflow) are fixed,
+                    # so compile 100% of translated lines (max_bytes=0) without reverting any HUD/help prompts!
+                    raw_patched, changed = build_budget_capped_gxt2_bytes(
+                        orig_entries=orig_entries,
+                        translated_by_hash=fn_map,
+                        font_mode=font_mode,
+                        max_bytes=0,
+                        orig_raw=orig_raw_bytes,
+                    )
+
+                    if changed and raw_patched:
+                        (dst_arch_dir / fn).write_bytes(raw_patched)
+                        compiled_files += 1
+
+            if install_mode == "mods":
+                dll_path, dll_msg = try_build_mods_redirector()
+                if on_log:
+                    on_log(f"[Mods Yönlendirici] {dll_msg}")
+                if dll_path is None:
+                    if on_log:
+                        on_log(
+                            "[Bilgi] C++ derleyicisi kurulu olmadığı için güvenli Sıfır-DLL Doğrudan NG + "
+                            "SHA-256 Otomatik Yedek moduna geçiliyor..."
+                        )
+                    install_mode = "direct"
+                else:
+                    shutil.copy2(dll_path, game_dir / "dinput8.dll")
+                    (game_dir / "replikai_mods.marker").write_text("ReplikAI Studio", encoding="utf-8")
+
+            if on_log:
+                on_log(
+                    f"[RPF7 NG Paketleyici] {compiled_files} güncellenmiş .gxt2 dosyası orijinal RPF7 NG "
+                    f"şifrelemesiyle paketleniyor (ilk yedek otomatik alınıyor)..."
+                )
+
+            inject_res = self._run_cli(
+                [
+                    "inject-lang",
+                    str(game_dir),
+                    str(staging_root),
+                    str(paths["backups"]),
+                    str(paths["keys"]),
+                    "--mode",
+                    install_mode,
+                ],
+                on_log=on_log,
+            )
+        finally:
+            shutil.rmtree(staging_root, ignore_errors=True)
         db.set_meta("patch_installed", "1")
         db.set_meta("last_font_mode", font_mode)
         if on_log:

@@ -26,7 +26,7 @@ _TAG_PATTERN = re.compile(
     r")"
 )
 
-_TOKEN_RE = re.compile(r"\[\[\s*T(\d+)\s*\]\]", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"\[\s*\[\s*T\s*([0-9O]+)\s*\]\s*\]", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -64,7 +64,8 @@ def unlock_and_verify_tags(translated_masked: str, tags: List[str], fallback_sou
     used_indices = set()
 
     def _restore(match: re.Match) -> str:
-        idx = int(match.group(1))
+        raw_digits = match.group(1).upper().replace("O", "0")
+        idx = int(raw_digits)
         if 0 <= idx < len(tags):
             used_indices.add(idx)
             return tags[idx]

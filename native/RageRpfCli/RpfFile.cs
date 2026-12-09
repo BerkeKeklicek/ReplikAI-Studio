@@ -925,7 +925,10 @@ namespace CodeWalker.GameFiles
             //entries may have been updated, so need to do this after ensuring header space
             var entriesdata = GetHeaderEntriesData();
 
-            //FileSize = ... //need to make sure this is updated for NG encryption...
+            if ((Parent == null) && (bw.BaseStream.Length > (StartPos + FileSize)))
+            {
+                FileSize = bw.BaseStream.Length - StartPos;
+            }
             switch (Encryption)
             {
                 case RpfEncryption.NONE: //no encryption
@@ -1661,19 +1664,24 @@ namespace CodeWalker.GameFiles
             if (entry == null)
             {
                 //no RSC7 header present, import as a binary file.
-                var compressed = (isrpf||isawc) ? data : CompressBytes(data);
+                //CRITICAL RAGE STREAMER FIX:
+                //1) Never compress .gxt2 tables with .NET DeflateStream (avoids RAGE in-place zlib sliding-window overrun).
+                //2) Never mark small or expanded deflate payloads as compressed (FileSize >= FileUncompressedSize underflows).
+                uint rawLen = (uint)data.Length;
+                bool isGxt2 = namel.EndsWith(".gxt2");
+                bool tryCompress = (!isrpf) && (!isawc) && (!isGxt2) && (data.Length >= 128);
+                byte[] compressed = tryCompress ? CompressBytes(data) : data;
+                bool useCompressed = tryCompress
+                    && (compressed != null)
+                    && (compressed.Length + 16 < data.Length)
+                    && (compressed.Length <= 0xFFFFFF);
+
                 var bentry = new RpfBinaryFileEntry();
-                bentry.EncryptionType = 0;//TODO: binary encryption
+                bentry.EncryptionType = 0;
                 bentry.IsEncrypted = false;
-                bentry.FileUncompressedSize = (uint)data.Length;
-                bentry.FileSize = (isrpf||isawc) ? 0 : (uint)compressed.Length;
-                if (bentry.FileSize > 0xFFFFFF)
-                {
-                    bentry.FileSize = 0;
-                    compressed = data; 
-                    //can't compress?? since apparently FileSize>0 means compressed...
-                }
-                data = compressed;
+                bentry.FileUncompressedSize = rawLen;
+                bentry.FileSize = useCompressed ? (uint)compressed.Length : 0u;
+                data = useCompressed ? compressed : data;
                 entry = bentry;
             }
 
