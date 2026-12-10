@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -459,6 +460,8 @@ using FnGetFileLengthU64    = uint64_t (*)(void*, uint64_t);
 using FnGetFileLengthLong   = uint64_t (*)(void*, const char*);
 using FnReadFull            = bool     (*)(void*, uint64_t, void*, uint32_t);
 using FnGetResourceVersion  = int32_t  (*)(void*, const char*, ResourceFlags*);
+using FnOpenBulkByIndex     = uint64_t (*)(void*, uint32_t, uint64_t*);
+using FnGetEntryCount       = uint32_t (*)(void*);
 
 static FnOpenFlags          g_origOpenFlags          = nullptr;
 static FnOpenHash           g_origOpenHash           = nullptr;
@@ -479,6 +482,114 @@ static FnGetFileLengthU64   g_origGetFileLengthU64   = nullptr;
 static FnGetFileLengthLong  g_origGetFileLengthLong  = nullptr;
 static FnReadFull           g_origReadFull           = nullptr;
 static FnGetResourceVersion g_origGetResourceVersion = nullptr;
+static FnOpenBulkByIndex    g_origOpenBulkByIndex    = nullptr;
+static FnGetEntryCount      g_origGetEntryCount      = nullptr;
+
+#pragma pack(push, 1)
+struct Rpf8TocEntry
+{
+    uint32_t nameHash;
+    uint8_t  cipherConfig;
+    uint8_t  cipherTag;
+    uint8_t  extId;
+    uint8_t  isResource;
+    uint64_t B;
+    uint64_t C;
+};
+#pragma pack(pop)
+
+static std::mutex g_patchedPackMutex;
+static std::unordered_set<void*> g_patchedPackfiles;
+
+static void PatchPackfile8TocIfNeeded(void* self)
+{
+    if (!self || g_yldbOverrides.empty())
+        return;
+    uint8_t* hdr = *reinterpret_cast<uint8_t**>(reinterpret_cast<uintptr_t>(self) + 0x78);
+    if (!hdr)
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(g_patchedPackMutex);
+        if (!g_patchedPackfiles.insert(hdr).second)
+            return;
+    }
+
+    uint32_t entryCount = *reinterpret_cast<uint32_t*>(hdr + 4);
+    if (entryCount == 0 || entryCount > 200000)
+        return;
+
+    auto* entries = reinterpret_cast<Rpf8TocEntry*>(hdr + 0x110);
+    uint32_t patchedCount = 0;
+    for (uint32_t i = 0; i < entryCount; ++i)
+    {
+        Rpf8TocEntry& e = entries[i];
+        if (e.extId != 76) // 76 == .yldb
+            continue;
+        auto it = g_yldbOverrides.find(e.nameHash);
+        if (it == g_yldbOverrides.end())
+            continue;
+
+        uint32_t hdr16[4] = {};
+        if (!ReadRsc8Header(it->second.path, hdr16) || hdr16[0] != 0x38435352u)
+            continue;
+
+        e.cipherConfig = 0;
+        e.cipherTag = 0xFF; // Unencrypted
+        e.isResource = 1;   // Resource, no trailing signature
+        uint64_t diskSizeBlocks = (it->second.size + 15ULL) >> 4;
+        uint64_t offsetBits = e.B & 0x07FFFFFFF0000000ULL;
+        e.B = (diskSizeBlocks & 0x0FFFFFFFULL) | offsetBits; // Compressor = 0 (uncompressed)
+        e.C = (static_cast<uint64_t>(hdr16[3]) << 32) | static_cast<uint64_t>(hdr16[2]);
+        ++patchedCount;
+    }
+
+    if (patchedCount > 0)
+    {
+        Log("PATCHED RPF8 TOC (hdr=0x%llX, entries=%u): %u Turkish .yldb entries registered!",
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hdr)),
+            entryCount, patchedCount);
+    }
+}
+
+static uint32_t Hook_GetEntryCount(void* self)
+{
+    PatchPackfile8TocIfNeeded(self);
+    return g_origGetEntryCount(self);
+}
+
+static uint64_t Hook_OpenBulkByIndex(void* self, uint32_t index, uint64_t* ptr)
+{
+    if (self && !g_yldbOverrides.empty())
+    {
+        PatchPackfile8TocIfNeeded(self);
+        uint8_t* hdr = *reinterpret_cast<uint8_t**>(reinterpret_cast<uintptr_t>(self) + 0x78);
+        if (hdr)
+        {
+            uint32_t entryCount = *reinterpret_cast<uint32_t*>(hdr + 4);
+            uint32_t idx = index & 0xFFFFu;
+            if (idx < entryCount)
+            {
+                const Rpf8TocEntry& e = reinterpret_cast<const Rpf8TocEntry*>(hdr + 0x110)[idx];
+                if (e.extId == 76)
+                {
+                    auto it = g_yldbOverrides.find(e.nameHash);
+                    if (it != g_yldbOverrides.end())
+                    {
+                        uint64_t h = OpenOverrideHandle(it->second, e.nameHash, "OpenBulkByIndex");
+                        if (h != ~0ULL)
+                        {
+                            if (ptr)
+                                *ptr = 0;
+                            return h;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return g_origOpenBulkByIndex(self, index, ptr);
+}
 
 static uint64_t Hook_OpenFlags(void* self, const char* fileName, bool readOnly, uint32_t shareFlags, uint32_t openFlags)
 {
@@ -859,11 +970,12 @@ static void LoadOverrideIndex(const std::wstring& yldbDir)
     FindClose(hFind);
 }
 
-static bool InstallVtableHooks(uintptr_t vtableAddr)
+static bool InstallVtableHooks(uintptr_t vtableAddr, bool isPackfile8)
 {
     uintptr_t* vt = reinterpret_cast<uintptr_t*>(vtableAddr);
+    size_t slotCount = isPackfile8 ? 90 : 55;
     DWORD oldProt = 0;
-    if (!VirtualProtect(vt, 55 * sizeof(uintptr_t), PAGE_READWRITE, &oldProt))
+    if (!VirtualProtect(vt, slotCount * sizeof(uintptr_t), PAGE_READWRITE, &oldProt))
     {
         Log("ERROR: VirtualProtect failed on fiPackfile vtable (err=%lu)", GetLastError());
         return false;
@@ -893,11 +1005,18 @@ static bool InstallVtableHooks(uintptr_t vtableAddr)
     swapSlot(32, reinterpret_cast<void*>(&Hook_GetFileLengthLong),  g_origGetFileLengthLong);
     swapSlot(47, reinterpret_cast<void*>(&Hook_ReadFull),           g_origReadFull);
     swapSlot(49, reinterpret_cast<void*>(&Hook_GetResourceVersion), g_origGetResourceVersion);
+    if (isPackfile8)
+    {
+        swapSlot(78, reinterpret_cast<void*>(&Hook_OpenBulkByIndex), g_origOpenBulkByIndex);
+        swapSlot(80, reinterpret_cast<void*>(&Hook_GetEntryCount),   g_origGetEntryCount);
+    }
 
     DWORD dummy = 0;
-    VirtualProtect(vt, 55 * sizeof(uintptr_t), oldProt, &dummy);
-    Log("OK: fiPackfile vtable hooked cleanly at 0x%llX (19 VFS slots active).",
-        static_cast<unsigned long long>(vtableAddr));
+    VirtualProtect(vt, slotCount * sizeof(uintptr_t), oldProt, &dummy);
+    Log("OK: fiPackfile%s vtable hooked cleanly at 0x%llX (%s).",
+        isPackfile8 ? "8" : "",
+        static_cast<unsigned long long>(vtableAddr),
+        isPackfile8 ? "21 VFS+Streaming slots active" : "19 VFS slots active");
     return true;
 }
 
@@ -961,12 +1080,12 @@ static DWORD WINAPI InitThread(LPVOID)
                 Log("Found fiPackfile (RPF7)=0x%llX -> fiPackfile8 (RPF8)=0x%llX",
                     static_cast<unsigned long long>(vtPf7),
                     static_cast<unsigned long long>(vtPf8));
-                InstallVtableHooks(vtPf8);
+                InstallVtableHooks(vtPf8, true);
                 return 0;
             }
             Log("WARN: fiPackfile8 not found near 0x%llX, falling back to fiPackfile.",
                 static_cast<unsigned long long>(vtPf7));
-            InstallVtableHooks(vtPf7);
+            InstallVtableHooks(vtPf7, false);
             return 0;
         }
         Sleep(50);
