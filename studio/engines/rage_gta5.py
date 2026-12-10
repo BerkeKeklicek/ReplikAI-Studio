@@ -129,15 +129,6 @@ class RageGta5Engine(BasePatchEngine):
                 install_dir=game_dir,
                 notes=note,
             )
-        if (game_dir / "RDR2.exe").exists():
-            return DetectedGame(
-                title="Red Dead Redemption 2",
-                engine_id=self.engine_id,
-                engine_label="Rockstar RAGE v8 (RPF8 + GXT2)",
-                universe_profile="rdr2",
-                install_dir=game_dir,
-                notes="RDR 2 algılandı (GXT2 tablo motoru hazır).",
-            )
         return None
 
     def _run_cli(self, args: List[str], on_log: Optional[Callable[[str], None]] = None) -> dict:

@@ -73,10 +73,11 @@ Her oyun stüdyosu metinlerini farklı bir ikili (binary) formatta paketler. Rep
 
 | Oyun Motoru Ailesi | Dosya & Arşiv Yapısı | Örnek Oyun Ekosistemi | Modül Durumu |
 | :--- | :--- | :--- | :--- |
-| **Rockstar RAGE (RPF7)** | `RPF7` (`NG 0x0FEFFFFF`) + İkili `2TXG (.gxt2)` + `JOAAT` Hash | Açık dünya aksiyon/hikaye oyunları (42 arşiv / 1.500+ `.gxt2` tablosu + DLC desteği) | ✅ **Tam Aktif (Uçtan Uca Otomatik)** |
+| **Rockstar RAGE (RPF7)** | `RPF7` (`NG 0x0FEFFFFF`) + İkili `2TXG (.gxt2)` + `JOAAT` Hash | GTA V (42 arşiv / 1.500+ `.gxt2` tablosu + DLC desteği) | ✅ **Tam Aktif (Oyun İçi Doğrulandı)** |
+| **Rockstar RAGE v8 (RPF8)** | `RPF8` + `TFIT2` + `Oodle` + `RSC8 v5 (.yldb)` + Yerel C++ VFS | Red Dead Redemption 2 (4.249 `.yldb` tablosu, orijinal `.rpf`'e 0 bayt dokunmadan) | ✅ **Tam Aktif (RPF8 + YLDB + C++ VFS)** |
 | **Unreal Engine 4 & 5** | İkili `FTextLocalizationResource (.locres v1–v3)` + `~mods/*_P.pak` | Modern UE4/UE5 hikaye, aksiyon, korku ve macera oyunları | ✅ **Aktif (Saf Python `.locres` & `_P.pak` Derleyici)** |
 | **Capcom RE Engine** | `.pak` + `GMSG (.msg.*)` 16-Bayt Sarmal XOR UTF-16LE Tablosu | Modern hayatta kalma / korku oyunları | 🟢 **Çekirdek Hazır (`GMSG` XOR Çözücü/Şifreleyici)** |
-| **Rockstar RAGE v8 / Unity / Özel Motorlar** | `RPF8` + `.gxt2`, `Unity AssetBundles`, `4A VFS`, `UE2/UE3 .int/.upk` | Batı/aksiyon destanları, *Metro* / *BioShock* tarzı hikaye klasikleri ve bağımsız oyunlar | 🔧 **Modüler Eklenti Yolu (`BasePatchEngine` Arayüzü Hazır)** |
+| **Unity / 4A / Özel Motorlar** | `Unity AssetBundles`, `4A VFS`, `UE2/UE3 .int/.upk` | *Metro*, *BioShock* tarzı hikaye klasikleri ve bağımsız oyunlar | 🔧 **Modüler Eklenti Yolu (`BasePatchEngine` Arayüzü Hazır)** |
 
 > Yeni bir oyuna veya oyun motoruna geçmek istediğinizde çeviri motoru veya arayüz baştan yazılmaz; yalnızca ilgili motorun dosya okuyucu/paketleyici sınıfı `studio/engines/` altına eklenir.
 
@@ -143,21 +144,25 @@ ReplikAI-Studio/
 ├── requirements.txt                # Resmi PyPI Python bağımlılıkları
 ├── LICENSE                         # MIT açık kaynak lisansı
 ├── native/
-│   ├── RageRpfCli/                 # %100 açık kaynak C# RPF7 NG şifre çözücü & paketleyici
+│   ├── RageRpfCli/                 # %100 açık kaynak C# RPF7 NG şifre çözücü & paketleyici (GTA V)
+│   ├── RageRpf8Cli/                # %100 açık kaynak C# RPF8 + TFIT2 + Oodle ayıklayıcı (RDR 2)
+│   ├── Rdr2VfsRedirector/          # %100 açık kaynak C++ RDR 2 fiPackfile VFS yönlendirici (version.dll)
 │   └── ModsRedirector/             # Opsiyonel açık kaynak C++ dinput8 mods\ yönlendirici kaynağı
 ├── studio/
 │   ├── core/
 │   │   ├── gxt2_codec.py           # İkili 2TXG (.gxt2) okuyucu/derleyici, JOAAT hash & EFIGS font modu
+│   │   ├── yldb_codec.py           # Saf Python RDR 2 RSC8 v5 (.yldb) okuyucu & derleyici
 │   │   ├── locres_codec.py         # Saf Python Unreal Engine 4/5 .locres (v1-v3) & _P.pak derleyici
 │   │   ├── re_msg_codec.py         # Capcom RE Engine GMSG 16-bayt sarmal XOR çözücü/şifreleyici
 │   │   ├── tag_locker.py           # ~y~, ~INPUT_*~, <C>, {0}, %s motor etiket kilidi ve onarıcı
 │   │   ├── glossary.py             # Evren özel isim kilidi ve oyun arayüzü sözlüğü
 │   │   ├── batch_translator.py     # Sıfır-Token çoklu-sunucu toplu çeviri & yerel Ollama motoru
 │   │   ├── project_db.py           # SQLite tabanlı CAT yerelleştirme veritabanı ve çeviri hafızası
-│   │   └── native_builder.py       # Şeffaf yerel dotnet / MSVC derleme yöneticisi
+│   │   └── native_builder.py       # Şeffaf yerel dotnet / ziglang / MSVC derleme yöneticisi
 │   ├── engines/
 │   │   ├── base_engine.py          # Modüler oyun motoru arayüzü ve yerel kütüphane tarayıcısı
 │   │   ├── rage_gta5.py            # Rockstar RAGE (RPF7 + GXT2 + DLC + SHA-256 Yedek/Geri Yükleme)
+│   │   ├── rage_rdr2.py            # Rockstar RAGE v8 (RPF8 + TFIT2 + YLDB + Yerel C++ VFS Yönlendirici)
 │   │   └── other_engines.py        # Unreal Engine (.locres -> ~mods/_P.pak) ve Capcom RE eklentileri
 │   └── ui/
 │       └── main_window.py          # Modern koyu temalı PySide6 (Qt6) Yama Üretim & CAT Tablo arayüzü

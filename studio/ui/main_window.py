@@ -44,6 +44,7 @@ from studio.core.project_db import LocalizationRow, ProjectDatabase
 from studio.engines.base_engine import BasePatchEngine, DetectedGame, discover_installed_games
 from studio.engines.other_engines import CapcomReEnginePlugin, UnrealLocresEngine
 from studio.engines.rage_gta5 import RageGta5Engine
+from studio.engines.rage_rdr2 import RDR2_GLOBAL_YLDB, RageRdr2Engine
 
 
 DARK_STUDIO_QSS = """
@@ -204,10 +205,12 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(DARK_STUDIO_QSS)
 
         self.rage_engine = RageGta5Engine()
+        self.rdr2_engine = RageRdr2Engine()
         self.ue_engine = UnrealLocresEngine()
         self.re_engine = CapcomReEnginePlugin()
         self.engines: List[BasePatchEngine] = [
             self.rage_engine,
+            self.rdr2_engine,
             self.ue_engine,
             self.re_engine,
         ]
@@ -563,10 +566,38 @@ class MainWindow(QMainWindow):
                 return eng
         return self.rage_engine
 
+    def _update_scope_choices(self, engine_id: str) -> None:
+        self.cmb_scope.blockSignals(True)
+        self.cmb_scope.clear()
+        if engine_id == "rage_rdr2":
+            self.cmb_scope.addItem(
+                "⚡ Ana Menü + Harita + Kamp + HUD + Günlük (global.yldb — Hızlı Test Önerilen)",
+                "core",
+            )
+            self.cmb_scope.addItem(
+                "🌍 %100 Tam Kapsam — Tüm Hikaye + Altyazılar + Yan Görevler (4.249 .yldb Dosya)",
+                "full",
+            )
+        else:
+            self.cmb_scope.addItem(
+                "⚡ Ana Menü + Telefon + Ana Hikaye Görevleri (Hızlı Test Önerilen)",
+                "core",
+            )
+            self.cmb_scope.addItem(
+                "📖 Tüm Ana Oyun (1.213 Dosya — Yan Diyaloglar, İnternet & Radyo Dahil)",
+                "full",
+            )
+            self.cmb_scope.addItem(
+                "🌍 %100 Tam Kapsam + Tüm DLC Paketleri (42 Arşiv / 1.504 Dosya — Her Şey)",
+                "full_dlc",
+            )
+        self.cmb_scope.blockSignals(False)
+
     def _on_game_selected(self, idx: int) -> None:
         if idx < 0 or idx >= len(self.detected_games):
             return
         self.active_game = self.detected_games[idx]
+        self._update_scope_choices(self.active_game.engine_id)
         self.lbl_engine_info.setText(
             f"Motor: {self.active_game.engine_label}  |  Evren Sözlüğü: {self.active_game.universe_profile.upper()}  |  "
             f"{self.active_game.notes}"
@@ -602,8 +633,13 @@ class MainWindow(QMainWindow):
         files = self.active_db.list_distinct_files()
         if "global.gxt2" in files:
             self.cmb_file_filter.addItem("⭐ global.gxt2 (Ana Menü / Telefon / HUD)", "global.gxt2")
+        if RDR2_GLOBAL_YLDB in files:
+            self.cmb_file_filter.addItem(
+                f"⭐ {RDR2_GLOBAL_YLDB} (global.yldb — Ana Menü / Kamp / Harita / HUD)",
+                RDR2_GLOBAL_YLDB,
+            )
         for f in files:
-            if f != "global.gxt2":
+            if f not in ("global.gxt2", RDR2_GLOBAL_YLDB):
                 self.cmb_file_filter.addItem(f, f)
         self.cmb_file_filter.blockSignals(False)
 

@@ -29,7 +29,9 @@ from studio.core.locres_codec import (
 from studio.core.project_db import ProjectDatabase
 from studio.core.re_msg_codec import encrypt_re_string_pool, xor_re_string_pool
 from studio.core.tag_locker import lock_tags, unlock_and_verify_tags
+from studio.core.yldb_codec import build_patched_yldb_bytes, parse_yldb_bytes
 from studio.engines.rage_gta5 import RageGta5Engine
+from studio.engines.rage_rdr2 import RageRdr2Engine
 
 
 def test_gxt2_binary_roundtrip_and_efigs_turkish_encoding() -> None:
@@ -201,3 +203,84 @@ def test_readonly_real_gta5_rpf7_scan_and_headless_ui() -> None:
     assert any("Grand Theft Auto V" in g.title for g in win.detected_games)
     win.close()
     _ = app
+
+
+@pytest.mark.skipif(
+    not Path(r"C:\Program Files\Epic Games\RedDeadRedemption2\RDR2.exe").exists(),
+    reason="Local RDR 2 installation not present on this test runner",
+)
+def test_readonly_real_rdr2_rpf8_scan_and_yldb_roundtrip() -> None:
+    """Strictly READ-ONLY verification against local RDR 2 + RSC8 v5 YLDB codec."""
+    rdr2_dir = Path(r"C:\Program Files\Epic Games\RedDeadRedemption2")
+    eng = RageRdr2Engine()
+    det = eng.detect(rdr2_dir)
+    assert det is not None
+    assert det.title == "Red Dead Redemption 2"
+    assert det.engine_id == "rage_rdr2"
+
+    secrets_path = eng.get_project_paths(rdr2_dir)["secrets"]
+    if secrets_path.exists():
+        scan_res = eng.scan_archives(rdr2_dir)
+        assert scan_res["ok"] is True
+        assert scan_res["total_yldb_files"] >= 4000
+
+    # Verify headless MainWindow also discovers RDR 2
+    from PySide6.QtWidgets import QApplication
+    from studio.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    assert any("Red Dead Redemption 2" in g.title for g in win.detected_games)
+    win.close()
+    _ = app
+
+
+def test_yldb_rsc8_v5_synthetic_roundtrip() -> None:
+    """Tests RSC8 v5 YLDB parser & compiler with a minimal synthetic RSC8 buffer."""
+    import struct
+
+    # Build a valid 2-bucket, 2-entry RSC8 v5 YLDB virtual payload
+    # Header at v+0x00 (48 bytes): v+0x10=buckets_vptr(0x50000030), v+0x18=bucket_count(2), v+0x20=entry_count(2), v+0x24=0x01000000
+    # Buckets at v+0x30 (2*8=16 bytes) -> v+0x40
+    # Nodes at v+0x40 (2*24=48 bytes) -> v+0x70
+    # Entries at v+0x70 (2*32=64 bytes) -> v+0xB0
+    # Strings at v+0xB0
+    vbase = 0x50000000
+    s0 = b"Story Mode\x00"
+    s1 = b"Mount Horse\x00"
+    v_s0 = 0xB0
+    v_s1 = v_s0 + len(s0)
+    total_vlen = ((v_s1 + len(s1) + 15) // 16) * 16
+
+    buf = bytearray(total_vlen)
+    struct.pack_into("<QQII", buf, 0x10, vbase + 0x30, 2, 2, 0x01000000)
+    # Bucket 0 -> node0 (0x40), Bucket 1 -> node1 (0x58)
+    struct.pack_into("<QQ", buf, 0x30, vbase + 0x40, vbase + 0x58)
+    # Node 0: key=0x00000002 (bucket 0), val=0x70, next=0
+    struct.pack_into("<QQQ", buf, 0x40, 0x00000002, vbase + 0x70, 0)
+    # Node 1: key=0x00000003 (bucket 1), val=0x90, next=0
+    struct.pack_into("<QQQ", buf, 0x58, 0x00000003, vbase + 0x90, 0)
+    # Entry 0 (v+0x70): str_vptr at +16, len at +24
+    struct.pack_into("<QQ", buf, 0x70 + 16, vbase + v_s0, len(s0))
+    # Entry 1 (v+0x90): str_vptr at +16, len at +24
+    struct.pack_into("<QQ", buf, 0x90 + 16, vbase + v_s1, len(s1))
+    buf[v_s0 : v_s0 + len(s0)] = s0
+    buf[v_s1 : v_s1 + len(s1)] = s1
+
+    rsc8 = struct.pack("<4sIII", b"RSC8", 0x00001F05, total_vlen, 0x00000005) + bytes(buf)
+    parsed = parse_yldb_bytes(rsc8)
+    assert len(parsed) == 2
+    by_hash = {e.key_hash: e.text for e in parsed}
+    assert by_hash[0x00000002] == "Story Mode"
+    assert by_hash[0x00000003] == "Mount Horse"
+
+    patched, any_changed = build_patched_yldb_bytes(
+        parsed,
+        {0x00000002: "Hikaye Modu", 0x00000003: "Ata Bin (Şükrü)"},
+        font_mode="efigs_safe",
+    )
+    assert any_changed is True
+    reparsed = parse_yldb_bytes(patched)
+    re_by_hash = {e.key_hash: e.text for e in reparsed}
+    assert re_by_hash[0x00000002] == "Hikaye Modu"
+    assert re_by_hash[0x00000003] == "Ata Bin (Sükrü)"
