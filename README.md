@@ -38,6 +38,21 @@
 | :---: | :---: |
 | ![RDR 2 Ana Menü Türkçe](docs/screenshots/rdr2_main_menu.jpg) | ![RDR 2 Duraklatma Menüsü Türkçe](docs/screenshots/rdr2_pause_menu.jpg) |
 
+### 🌴 Grand Theft Auto V — RPF7 NG + İkili `.gxt2` (Sıfır DLL / Sıfır `.asi`)
+*(Açılış ekranından akıllı telefona, HUD uyarılarından oyun içi altyazılara kadar 42 arşiv / 1.500+ tablo %100 doğal Türkçe)*
+
+| Telefon & Diyalog Altyazısı (`0 ms` Doğal Altyazı) | Oyun İçi HUD & Sistem Bildirimleri |
+| :---: | :---: |
+| ![GTA 5 Telefon ve Altyazı Türkçe](docs/screenshots/gta5_phone_subtitle.jpg) | ![GTA 5 HUD Bildirimleri Türkçe](docs/screenshots/gta5_hud_notifications.jpg) |
+
+<details>
+<summary><b>📄 GTA V Açılış & Yasal Uyarı Ekranını Görüntüle (Giriş Ekranından İtibaren %100 Türkçe)</b></summary>
+<br>
+
+![GTA 5 Açılış ve Yasal Uyarı Ekranı Türkçe](docs/screenshots/gta5_legal_loading.png)
+
+</details>
+
 ---
 
 ## 🎯 Neden Doğal Dosya Yaması?
