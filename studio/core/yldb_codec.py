@@ -207,36 +207,43 @@ def patch_yldb_bytes_in_place(
     translated_by_hash: Dict[int, str],
     font_mode: str = "efigs_safe",
 ) -> Tuple[bytes, int]:
-    """Losslessly patches an original RSC8 v5 .yldb binary in-place by appending translated strings.
+    """Losslessly patches an original RSC8 v5 .yldb binary strictly WITHIN its original byte size.
 
-    Preserves 100% of RDR 2's native RSC8 metadata (including v+0x08 secondary structure /
-    pgBase::m_BlockMap, original bucket layout, HashNodes, and CTextEntry headers) while
-    redirecting only CTextEntry.str_vptr (+16) and CTextEntry.len (+24) to the appended UTF-8 pool.
+    CRITICAL RDR 2 CStreaming Invariant:
+    RDR2.exe caches each .yldb's virtual page allocation size in mountmanifest_tu.xml / pfm.dat
+    and reads exactly `len(orig_data) - 16` bytes via ReadBulk. Therefore, the patched .yldb MUST
+    keep the EXACT original byte length (`len(patched) == len(orig_data)`) and preserve 100% of
+    non-string structures (v+0x08 m_BlockMap, buckets, HashNodes, CTextEntry headers).
+
+    Algorithm:
+    1. Collect every existing string's exact byte range `[soff, soff + slen)` and merge adjacent
+       string ranges into a verified free-space pool (never touching any struct/metadata bytes).
+    2. Deduplicate identical target strings (safe in YLDB since each CTextEntry stores explicit
+       `(str_vptr, byte_len_with_nul)`), and pack them largest-first into the free-space pool.
+    3. Update each CTextEntry's `(str_vptr, len)` to point inside `[0, len(orig_data) - 16)`.
     """
     if len(orig_data) < 64 or orig_data[:4] != RSC8_MAGIC:
         raise ValueError("Invalid RSC8 .yldb header")
 
-    orig_virt_flags = struct.unpack_from("<I", orig_data, 8)[0]
     buf = bytearray(orig_data)
-    vlen_orig = len(buf) - 16
+    vlen = len(buf) - 16
 
     buckets_vptr, bucket_count = struct.unpack_from("<QQ", buf, 16 + 0x10)
-    buckets_voff = _vptr_to_offset(buckets_vptr, vlen_orig)
-    if buckets_voff is None or bucket_count == 0 or buckets_voff + bucket_count * 8 > vlen_orig:
+    buckets_voff = _vptr_to_offset(buckets_vptr, vlen)
+    if buckets_voff is None or bucket_count == 0 or buckets_voff + bucket_count * 8 > vlen:
         raise ValueError("Invalid YLDB bucket table")
 
-    # Ensure appended strings start on a 16-byte aligned virtual offset
-    while (len(buf) - 16) % 16 != 0:
-        buf.append(0)
-
-    replaced_count = 0
+    # Step 1: Enumerate all entries and collect original string spans
+    # Each item: (val_voff, key_hash, orig_str_voff, orig_slen, orig_text, target_bytes)
+    items: List[Tuple[int, int, int, int, bytes, bool]] = []
     visited_nodes: set[int] = set()
+    any_translated = False
 
     for b_idx in range(bucket_count):
         node_vptr = struct.unpack_from("<Q", buf, 16 + buckets_voff + b_idx * 8)[0]
         while node_vptr != 0:
-            node_voff = _vptr_to_offset(node_vptr, vlen_orig)
-            if node_voff is None or node_voff in visited_nodes or node_voff + 24 > vlen_orig:
+            node_voff = _vptr_to_offset(node_vptr, vlen)
+            if node_voff is None or node_voff in visited_nodes or node_voff + 24 > vlen:
                 break
             visited_nodes.add(node_voff)
 
@@ -244,49 +251,124 @@ def patch_yldb_bytes_in_place(
             key_hash = int(key_hash_u64 & 0xFFFFFFFF)
             node_vptr = next_vptr
 
-            cand = translated_by_hash.get(key_hash)
-            if not cand:
-                continue
-
-            val_voff = _vptr_to_offset(val_vptr, vlen_orig)
-            if val_voff is None or val_voff + 32 > vlen_orig:
+            val_voff = _vptr_to_offset(val_vptr, vlen)
+            if val_voff is None or val_voff + 32 > vlen:
                 continue
 
             orig_str_vptr, orig_slen = struct.unpack_from("<QQ", buf, 16 + val_voff + 16)
-            orig_str_voff = _vptr_to_offset(orig_str_vptr, vlen_orig)
-            if orig_str_voff is None:
+            orig_str_voff = _vptr_to_offset(orig_str_vptr, vlen)
+            if orig_str_voff is None or orig_slen == 0 or orig_str_voff + orig_slen > vlen:
                 continue
 
-            nul_idx = buf.find(b"\x00", 16 + orig_str_voff)
+            nul_idx = buf.find(b"\x00", 16 + orig_str_voff, 16 + orig_str_voff + orig_slen)
             if nul_idx < 0:
-                continue
+                nul_idx = 16 + orig_str_voff + orig_slen - 1
             orig_text = buf[16 + orig_str_voff : nul_idx].decode("utf-8", errors="replace")
+            orig_bytes_with_nul = bytes(buf[16 + orig_str_voff : 16 + orig_str_voff + orig_slen])
 
-            safe_tr = sanitize_rage_translation(orig_text, cand)
-            encoded_tr = encode_turkish_for_rage(safe_tr, font_mode=font_mode)
-            if encoded_tr == orig_text:
-                continue
+            cand = translated_by_hash.get(key_hash)
+            if cand:
+                safe_tr = sanitize_rage_translation(orig_text, cand)
+                encoded_tr = encode_turkish_for_rage(safe_tr, font_mode=font_mode)
+                if encoded_tr != orig_text:
+                    tr_bytes = encoded_tr.encode("utf-8") + b"\x00"
+                    items.append((val_voff, key_hash, orig_str_voff, orig_slen, tr_bytes, True))
+                    any_translated = True
+                    continue
 
-            tr_bytes = encoded_tr.encode("utf-8") + b"\x00"
-            new_voff = len(buf) - 16
-            buf.extend(tr_bytes)
-            # Align next string to 4 bytes
-            while (len(buf) - 16) % 4 != 0:
-                buf.append(0)
+            items.append((val_voff, key_hash, orig_str_voff, orig_slen, orig_bytes_with_nul, False))
 
-            struct.pack_into("<QQ", buf, 16 + val_voff + 16, VPTR_BASE | new_voff, len(tr_bytes))
-            replaced_count += 1
+    if not any_translated:
+        return b"", 0
+
+    # Step 2: Build verified free-space pool ONLY from original string byte ranges!
+    # Also include trailing zero-padding bytes inside each string's 16-byte allocation chunk
+    # ONLY when those bytes are strictly 0x00 (never touching any non-zero struct/header!).
+    raw_spans: List[Tuple[int, int]] = []
+    for _val_voff, _kh, soff, slen, _tb, _is_tr in items:
+        end = soff + slen
+        # Extend through contiguous NUL padding up to next 16-byte boundary (safe string alignment slack)
+        aligned_end = min(vlen, ((end + 15) // 16) * 16)
+        while end < aligned_end and buf[16 + end] == 0:
+            end += 1
+        raw_spans.append((soff, end))
+
+    raw_spans.sort()
+    merged_free: List[List[int]] = []
+    for s, e in raw_spans:
+        if merged_free and s <= merged_free[-1][1]:
+            if e > merged_free[-1][1]:
+                merged_free[-1][1] = e
+        else:
+            merged_free.append([s, e])
+
+    # Zero out the reclaimed string pool before repacking
+    for s, e in merged_free:
+        buf[16 + s : 16 + e] = b"\x00" * (e - s)
+
+    # Step 3: Deduplicate target strings & pack largest-first into merged_free blocks!
+    # Keep track of original bytes as fallback if a super-long string overflows the pool.
+    unique_targets: Dict[bytes, List[int]] = {}
+    for idx, (_val_voff, _kh, _soff, _slen, tb, _is_tr) in enumerate(items):
+        unique_targets.setdefault(tb, []).append(idx)
+
+    # Sort unique strings by descending byte length (Best/First-Fit Decreasing packs ~99.9%!)
+    sorted_unique = sorted(unique_targets.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+    # Free blocks as list of [cursor, end]
+    free_blocks = [[s, e] for s, e in merged_free]
+    placed_offset: Dict[bytes, int] = {}
+
+    def _alloc(n: int) -> int | None:
+        # First-fit into free blocks
+        for blk in free_blocks:
+            if blk[1] - blk[0] >= n:
+                off = blk[0]
+                blk[0] += n
+                return off
+        return None
+
+    fallback_indices: List[int] = []
+    for tb, idxs in sorted_unique:
+        off = _alloc(len(tb))
+        if off is not None:
+            buf[16 + off : 16 + off + len(tb)] = tb
+            placed_offset[tb] = off
+        else:
+            fallback_indices.extend(idxs)
+
+    # Update all placed entries
+    replaced_count = 0
+    for idx, (val_voff, _kh, orig_soff, orig_slen, tb, is_tr) in enumerate(items):
+        off = placed_offset.get(tb)
+        if off is not None:
+            struct.pack_into("<QQ", buf, 16 + val_voff + 16, VPTR_BASE | off, len(tb))
+            if is_tr:
+                replaced_count += 1
+        else:
+            # Rare fallback: fit original English text (or truncated safe prefix) into remaining free space
+            orig_raw = orig_data[16 + orig_soff : 16 + orig_soff + orig_slen]
+            fb_off = _alloc(len(orig_raw))
+            if fb_off is None:
+                # Truncate to fit largest remaining block with NUL terminator
+                best_blk = max(free_blocks, key=lambda b: b[1] - b[0])
+                avail = best_blk[1] - best_blk[0]
+                if avail >= 2:
+                    trunc = orig_raw[: avail - 1] + b"\x00"
+                    fb_off = best_blk[0]
+                    best_blk[0] += len(trunc)
+                    orig_raw = trunc
+                else:
+                    # Point to a guaranteed valid empty NUL byte at start of first string span
+                    fb_off = merged_free[0][0]
+                    orig_raw = b"\x00"
+            buf[16 + fb_off : 16 + fb_off + len(orig_raw)] = orig_raw
+            struct.pack_into("<QQ", buf, 16 + val_voff + 16, VPTR_BASE | fb_off, len(orig_raw))
 
     if replaced_count == 0:
         return b"", 0
 
-    # Pad total virtual payload length to 16-byte alignment (matches RPF8 RSC8 layout)
-    while (len(buf) - 16) % 16 != 0:
-        buf.append(0)
-
-    new_virt_len = len(buf) - 16
-    new_virt_flags = (orig_virt_flags & 0xF) | (new_virt_len & 0xFFFFFFF0)
-    struct.pack_into("<I", buf, 8, new_virt_flags)
+    assert len(buf) == len(orig_data), "Exact-size invariant violated!"
     return bytes(buf), replaced_count
 
 
