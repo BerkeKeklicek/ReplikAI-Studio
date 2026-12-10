@@ -799,6 +799,30 @@ static uintptr_t FindFiPackfileVtable(uintptr_t base, size_t imageSize)
     return 0;
 }
 
+static uintptr_t FindFiPackfile8Vtable(uintptr_t vtPf7, uintptr_t base, size_t imageSize)
+{
+    const uintptr_t* p7 = reinterpret_cast<const uintptr_t*>(vtPf7);
+    uintptr_t s7 = p7[7];
+    uintptr_t s8 = p7[8];
+    uintptr_t s11 = p7[11];
+
+    uintptr_t scanStart = vtPf7 + 0x100;
+    uintptr_t scanEnd = vtPf7 + 0x2000;
+    if (scanEnd > base + imageSize - 55 * sizeof(uintptr_t))
+        scanEnd = base + imageSize - 55 * sizeof(uintptr_t);
+
+    for (uintptr_t addr = scanStart; addr < scanEnd; addr += sizeof(uintptr_t))
+    {
+        const uintptr_t* cand = reinterpret_cast<const uintptr_t*>(addr);
+        if (cand[7] == s7 && cand[8] == s8 && cand[11] == s11 &&
+            cand[3] != s7 && cand[4] != s7 && cand[5] != s7)
+        {
+            return addr;
+        }
+    }
+    return 0;
+}
+
 static void LoadOverrideIndex(const std::wstring& yldbDir)
 {
     std::wstring pattern = yldbDir + L"\\*.yldb";
@@ -928,10 +952,21 @@ static DWORD WINAPI InitThread(LPVOID)
     // Poll up to 45 seconds for Arxan unpack to finish
     for (int attempt = 0; attempt < 900; ++attempt)
     {
-        uintptr_t vtable = FindFiPackfileVtable(base, imageSize);
-        if (vtable != 0)
+        uintptr_t vtPf7 = FindFiPackfileVtable(base, imageSize);
+        if (vtPf7 != 0)
         {
-            InstallVtableHooks(vtable);
+            uintptr_t vtPf8 = FindFiPackfile8Vtable(vtPf7, base, imageSize);
+            if (vtPf8 != 0)
+            {
+                Log("Found fiPackfile (RPF7)=0x%llX -> fiPackfile8 (RPF8)=0x%llX",
+                    static_cast<unsigned long long>(vtPf7),
+                    static_cast<unsigned long long>(vtPf8));
+                InstallVtableHooks(vtPf8);
+                return 0;
+            }
+            Log("WARN: fiPackfile8 not found near 0x%llX, falling back to fiPackfile.",
+                static_cast<unsigned long long>(vtPf7));
+            InstallVtableHooks(vtPf7);
             return 0;
         }
         Sleep(50);
