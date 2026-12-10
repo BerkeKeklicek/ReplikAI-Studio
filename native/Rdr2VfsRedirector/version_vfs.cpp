@@ -273,13 +273,55 @@ struct OverrideEntry
 {
     std::wstring path;
     uint64_t size = 0;
-    uint32_t rscMagic = 0;
-    uint32_t rscVersion = 0;
-    uint32_t virtFlags = 0;
-    uint32_t physFlags = 0;
 };
 
 static std::unordered_map<uint32_t, OverrideEntry> g_yldbOverrides;
+static std::atomic<uint32_t> g_diagLogCount{0};
+
+static bool ContainsIgnoreCase(const char* haystack, const char* needle)
+{
+    if (!haystack || !needle)
+        return false;
+    size_t nlen = std::strlen(needle);
+    if (nlen == 0)
+        return true;
+    for (const char* p = haystack; *p; ++p)
+    {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               std::tolower(static_cast<unsigned char>(p[i])) ==
+                   std::tolower(static_cast<unsigned char>(needle[i])))
+        {
+            ++i;
+        }
+        if (i == nlen)
+            return true;
+    }
+    return false;
+}
+
+static void DiagLogPath(const char* tag, const char* fileName)
+{
+    if (!fileName)
+        return;
+    bool interesting = ContainsIgnoreCase(fileName, "yldb") ||
+                       ContainsIgnoreCase(fileName, "american") ||
+                       ContainsIgnoreCase(fileName, "lang");
+    uint32_t c = g_diagLogCount.load();
+    if (interesting || c < 15)
+    {
+        if (g_diagLogCount.fetch_add(1) < 60)
+            Log("TRACE %s: %s", tag, fileName);
+    }
+}
+
+static bool ReadRsc8Header(const std::wstring& path, uint32_t hdr[4])
+{
+    std::ifstream ifs(path.c_str(), std::ios::binary);
+    if (!ifs)
+        return false;
+    return static_cast<bool>(ifs.read(reinterpret_cast<char*>(hdr), 16));
+}
 
 static bool TryLookupByPath(const char* fileName, OverrideEntry& outEntry, uint32_t& outHash)
 {
@@ -401,6 +443,8 @@ struct ResourceFlags
     uint64_t fileTime;
 };
 
+using FnOpenFlags           = uint64_t (*)(void*, const char*, bool, uint32_t, uint32_t);
+using FnOpenHash            = uint64_t (*)(void*, uint32_t*);
 using FnOpenHashExt         = uint64_t (*)(void*, uint32_t*, int);
 using FnOpen                = uint64_t (*)(void*, const char*, bool);
 using FnOpenBulk            = uint64_t (*)(void*, const char*, uint64_t*);
@@ -416,6 +460,8 @@ using FnGetFileLengthLong   = uint64_t (*)(void*, const char*);
 using FnReadFull            = bool     (*)(void*, uint64_t, void*, uint32_t);
 using FnGetResourceVersion  = int32_t  (*)(void*, const char*, ResourceFlags*);
 
+static FnOpenFlags          g_origOpenFlags          = nullptr;
+static FnOpenHash           g_origOpenHash           = nullptr;
 static FnOpenHashExt        g_origOpenHashExt        = nullptr;
 static FnOpen               g_origOpen               = nullptr;
 static FnOpenBulk           g_origOpenBulk           = nullptr;
@@ -434,16 +480,48 @@ static FnGetFileLengthLong  g_origGetFileLengthLong  = nullptr;
 static FnReadFull           g_origReadFull           = nullptr;
 static FnGetResourceVersion g_origGetResourceVersion = nullptr;
 
+static uint64_t Hook_OpenFlags(void* self, const char* fileName, bool readOnly, uint32_t shareFlags, uint32_t openFlags)
+{
+    DiagLogPath("Pack.OpenFlags", fileName);
+    OverrideEntry entry;
+    uint32_t hash = 0;
+    if (readOnly && TryLookupByPath(fileName, entry, hash))
+    {
+        uint64_t h = OpenOverrideHandle(entry, hash, "OpenFlags");
+        if (h != ~0ULL)
+            return h;
+    }
+    return g_origOpenFlags(self, fileName, readOnly, shareFlags, openFlags);
+}
+
+static uint64_t Hook_OpenHash(void* self, uint32_t* hashValue)
+{
+    if (hashValue)
+    {
+        if (g_diagLogCount.fetch_add(1) < 15)
+            Log("TRACE Pack.OpenHash: 0x%08X", *hashValue);
+    }
+    return g_origOpenHash(self, hashValue);
+}
+
 static uint64_t Hook_OpenHashExt(void* self, uint32_t* hashValue, int extension)
 {
-    if (hashValue && extension == 76) // 76 == .yldb
+    if (hashValue)
     {
-        auto it = g_yldbOverrides.find(*hashValue);
-        if (it != g_yldbOverrides.end())
+        if (extension == 76 || g_diagLogCount.load() < 15)
         {
-            uint64_t h = OpenOverrideHandle(it->second, *hashValue, "OpenHashExt");
-            if (h != ~0ULL)
-                return h;
+            if (g_diagLogCount.fetch_add(1) < 60)
+                Log("TRACE Pack.OpenHashExt: 0x%08X ext=%d", *hashValue, extension);
+        }
+        if (extension == 76) // 76 == .yldb
+        {
+            auto it = g_yldbOverrides.find(*hashValue);
+            if (it != g_yldbOverrides.end())
+            {
+                uint64_t h = OpenOverrideHandle(it->second, *hashValue, "OpenHashExt");
+                if (h != ~0ULL)
+                    return h;
+            }
         }
     }
     return g_origOpenHashExt(self, hashValue, extension);
@@ -451,6 +529,7 @@ static uint64_t Hook_OpenHashExt(void* self, uint32_t* hashValue, int extension)
 
 static uint64_t Hook_Open(void* self, const char* fileName, bool readOnly)
 {
+    DiagLogPath("Pack.Open", fileName);
     OverrideEntry entry;
     uint32_t hash = 0;
     if (readOnly && TryLookupByPath(fileName, entry, hash))
@@ -464,6 +543,7 @@ static uint64_t Hook_Open(void* self, const char* fileName, bool readOnly)
 
 static uint64_t Hook_OpenBulk(void* self, const char* fileName, uint64_t* ptr)
 {
+    DiagLogPath("Pack.OpenBulk", fileName);
     OverrideEntry entry;
     uint32_t hash = 0;
     if (TryLookupByPath(fileName, entry, hash))
@@ -481,6 +561,7 @@ static uint64_t Hook_OpenBulk(void* self, const char* fileName, uint64_t* ptr)
 
 static uint64_t Hook_OpenBulkWrap(void* self, const char* fileName, uint64_t* ptr, void* ov)
 {
+    DiagLogPath("Pack.OpenBulkWrap", fileName);
     OverrideEntry entry;
     uint32_t hash = 0;
     if (TryLookupByPath(fileName, entry, hash))
@@ -651,20 +732,23 @@ static bool Hook_ReadFull(void* self, uint64_t handle, void* buffer, uint32_t le
 
 static int32_t Hook_GetResourceVersion(void* self, const char* fileName, ResourceFlags* flags)
 {
+    DiagLogPath("Pack.GetResourceVersion", fileName);
     OverrideEntry entry;
     uint32_t hash = 0;
     if (TryLookupByPath(fileName, entry, hash))
     {
+        uint32_t hdr[4] = {0x38435352u, 0x00001F05u, 0u, 0x00000005u};
+        ReadRsc8Header(entry.path, hdr);
         if (flags)
         {
-            flags->magic = entry.rscMagic;
-            flags->version = entry.rscVersion;
-            flags->virtPages = entry.virtFlags;
-            flags->physPages = entry.physFlags;
+            flags->magic = hdr[0];
+            flags->version = hdr[1];
+            flags->virtPages = hdr[2];
+            flags->physPages = hdr[3];
             flags->fileSize = entry.size;
             flags->fileTime = 0;
         }
-        return static_cast<int32_t>(entry.rscVersion & 0xFFu);
+        return static_cast<int32_t>(hdr[1] & 0xFFu);
     }
     return g_origGetResourceVersion(self, fileName, flags);
 }
@@ -745,20 +829,6 @@ static void LoadOverrideIndex(const std::wstring& yldbDir)
         OverrideEntry entry;
         entry.path = fullPath;
         entry.size = (static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) | ffd.nFileSizeLow;
-
-        // Read 16-byte RSC8 header
-        std::ifstream ifs(fullPath.c_str(), std::ios::binary);
-        if (ifs)
-        {
-            uint32_t hdr[4] = {};
-            if (ifs.read(reinterpret_cast<char*>(hdr), 16))
-            {
-                entry.rscMagic = hdr[0];
-                entry.rscVersion = hdr[1];
-                entry.virtFlags = hdr[2];
-                entry.physFlags = hdr[3];
-            }
-        }
         g_yldbOverrides[hash] = std::move(entry);
     } while (FindNextFileW(hFind, &ffd));
 
@@ -780,6 +850,8 @@ static bool InstallVtableHooks(uintptr_t vtableAddr)
         vt[idx] = reinterpret_cast<uintptr_t>(hookFn);
     };
 
+    swapSlot(1,  reinterpret_cast<void*>(&Hook_OpenFlags),          g_origOpenFlags);
+    swapSlot(2,  reinterpret_cast<void*>(&Hook_OpenHash),           g_origOpenHash);
     swapSlot(3,  reinterpret_cast<void*>(&Hook_OpenHashExt),        g_origOpenHashExt);
     swapSlot(4,  reinterpret_cast<void*>(&Hook_Open),               g_origOpen);
     swapSlot(5,  reinterpret_cast<void*>(&Hook_OpenBulk),           g_origOpenBulk);
@@ -800,7 +872,7 @@ static bool InstallVtableHooks(uintptr_t vtableAddr)
 
     DWORD dummy = 0;
     VirtualProtect(vt, 55 * sizeof(uintptr_t), oldProt, &dummy);
-    Log("OK: fiPackfile vtable hooked cleanly at 0x%llX (17 VFS slots active).",
+    Log("OK: fiPackfile vtable hooked cleanly at 0x%llX (19 VFS slots active).",
         static_cast<unsigned long long>(vtableAddr));
     return true;
 }
