@@ -876,7 +876,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReason, LPVOID)
     if (ulReason == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(hModule);
-        EnsureRealVersionLoaded();
+        // Do NOT call LoadLibraryW inside DllMain (avoids Windows Loader Lock deadlock);
+        // ResolveVersionProc loads System32\version.dll lazily on first API call.
         HANDLE hThread = CreateThread(nullptr, 0, replikai::InitThread, nullptr, 0, nullptr);
         if (hThread)
             CloseHandle(hThread);
