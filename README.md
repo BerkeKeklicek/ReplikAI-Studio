@@ -38,14 +38,6 @@
 | :---: | :---: |
 | ![RDR 2 Ana Menü Türkçe](docs/screenshots/rdr2_main_menu.jpg) | ![RDR 2 Duraklatma Menüsü Türkçe](docs/screenshots/rdr2_pause_menu.jpg) |
 
-<div align="center">
-
-**Oyun İçi Diyalog Altyazıları & Etkileşim Komutları (`0 ms` — Oyunun Kendi Motorundan)**
-
-![RDR 2 Oyun İçi Altyazı ve Etkileşim Türkçe](docs/screenshots/rdr2_camp_dialogue.jpg)
-
-</div>
-
 ---
 
 ## 🎯 Neden Doğal Dosya Yaması?
