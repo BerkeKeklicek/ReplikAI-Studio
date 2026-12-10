@@ -193,6 +193,103 @@ def build_yldb_bytes(
     return bytes(out)
 
 
+def _vptr_to_offset(vptr: int, vlen: int) -> int | None:
+    if (vptr & 0xF0000000) != VPTR_BASE:
+        return None
+    off = vptr & 0x0FFFFFFF
+    if off >= vlen:
+        return None
+    return off
+
+
+def patch_yldb_bytes_in_place(
+    orig_data: bytes,
+    translated_by_hash: Dict[int, str],
+    font_mode: str = "efigs_safe",
+) -> Tuple[bytes, int]:
+    """Losslessly patches an original RSC8 v5 .yldb binary in-place by appending translated strings.
+
+    Preserves 100% of RDR 2's native RSC8 metadata (including v+0x08 secondary structure /
+    pgBase::m_BlockMap, original bucket layout, HashNodes, and CTextEntry headers) while
+    redirecting only CTextEntry.str_vptr (+16) and CTextEntry.len (+24) to the appended UTF-8 pool.
+    """
+    if len(orig_data) < 64 or orig_data[:4] != RSC8_MAGIC:
+        raise ValueError("Invalid RSC8 .yldb header")
+
+    orig_virt_flags = struct.unpack_from("<I", orig_data, 8)[0]
+    buf = bytearray(orig_data)
+    vlen_orig = len(buf) - 16
+
+    buckets_vptr, bucket_count = struct.unpack_from("<QQ", buf, 16 + 0x10)
+    buckets_voff = _vptr_to_offset(buckets_vptr, vlen_orig)
+    if buckets_voff is None or bucket_count == 0 or buckets_voff + bucket_count * 8 > vlen_orig:
+        raise ValueError("Invalid YLDB bucket table")
+
+    # Ensure appended strings start on a 16-byte aligned virtual offset
+    while (len(buf) - 16) % 16 != 0:
+        buf.append(0)
+
+    replaced_count = 0
+    visited_nodes: set[int] = set()
+
+    for b_idx in range(bucket_count):
+        node_vptr = struct.unpack_from("<Q", buf, 16 + buckets_voff + b_idx * 8)[0]
+        while node_vptr != 0:
+            node_voff = _vptr_to_offset(node_vptr, vlen_orig)
+            if node_voff is None or node_voff in visited_nodes or node_voff + 24 > vlen_orig:
+                break
+            visited_nodes.add(node_voff)
+
+            key_hash_u64, val_vptr, next_vptr = struct.unpack_from("<QQQ", buf, 16 + node_voff)
+            key_hash = int(key_hash_u64 & 0xFFFFFFFF)
+            node_vptr = next_vptr
+
+            cand = translated_by_hash.get(key_hash)
+            if not cand:
+                continue
+
+            val_voff = _vptr_to_offset(val_vptr, vlen_orig)
+            if val_voff is None or val_voff + 32 > vlen_orig:
+                continue
+
+            orig_str_vptr, orig_slen = struct.unpack_from("<QQ", buf, 16 + val_voff + 16)
+            orig_str_voff = _vptr_to_offset(orig_str_vptr, vlen_orig)
+            if orig_str_voff is None:
+                continue
+
+            nul_idx = buf.find(b"\x00", 16 + orig_str_voff)
+            if nul_idx < 0:
+                continue
+            orig_text = buf[16 + orig_str_voff : nul_idx].decode("utf-8", errors="replace")
+
+            safe_tr = sanitize_rage_translation(orig_text, cand)
+            encoded_tr = encode_turkish_for_rage(safe_tr, font_mode=font_mode)
+            if encoded_tr == orig_text:
+                continue
+
+            tr_bytes = encoded_tr.encode("utf-8") + b"\x00"
+            new_voff = len(buf) - 16
+            buf.extend(tr_bytes)
+            # Align next string to 4 bytes
+            while (len(buf) - 16) % 4 != 0:
+                buf.append(0)
+
+            struct.pack_into("<QQ", buf, 16 + val_voff + 16, VPTR_BASE | new_voff, len(tr_bytes))
+            replaced_count += 1
+
+    if replaced_count == 0:
+        return b"", 0
+
+    # Pad total virtual payload length to 16-byte alignment (matches RPF8 RSC8 layout)
+    while (len(buf) - 16) % 16 != 0:
+        buf.append(0)
+
+    new_virt_len = len(buf) - 16
+    new_virt_flags = (orig_virt_flags & 0xF) | (new_virt_len & 0xFFFFFFF0)
+    struct.pack_into("<I", buf, 8, new_virt_flags)
+    return bytes(buf), replaced_count
+
+
 def build_patched_yldb_bytes(
     orig_entries: List[YldbEntry],
     translated_by_hash: Dict[int, str],

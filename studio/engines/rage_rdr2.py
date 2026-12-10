@@ -32,7 +32,7 @@ from studio.core.native_builder import (
     ensure_rdr2_vfs_dll_built,
 )
 from studio.core.project_db import ProjectDatabase
-from studio.core.yldb_codec import build_patched_yldb_bytes, parse_yldb_file
+from studio.core.yldb_codec import parse_yldb_file, patch_yldb_bytes_in_place
 from studio.engines.base_engine import BasePatchEngine, DetectedGame
 
 
@@ -271,16 +271,16 @@ class RageRdr2Engine(BasePatchEngine):
             orig_path = merged_dir / fn
             if not orig_path.exists():
                 continue
-            orig_entries = parse_yldb_file(orig_path)
-            patched_bytes, any_changed = build_patched_yldb_bytes(
-                orig_entries,
+            orig_bytes = orig_path.read_bytes()
+            patched_bytes, replaced_count = patch_yldb_bytes_in_place(
+                orig_bytes,
                 trans_map,
                 font_mode=font_mode,
             )
-            if any_changed:
+            if replaced_count > 0:
                 (yldb_out_dir / fn).write_bytes(patched_bytes)
                 compiled_files += 1
-                total_replaced += sum(1 for e in orig_entries if e.key_hash in trans_map)
+                total_replaced += replaced_count
 
         if compiled_files == 0:
             raise RuntimeError("Derlenecek değiştirilmiş .yldb dosyası bulunamadı.")

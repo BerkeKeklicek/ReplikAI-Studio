@@ -708,7 +708,9 @@ static uint32_t Hook_Read(void* self, uint64_t handle, void* buffer, uint32_t to
     return g_origRead(self, handle, buffer, toRead);
 }
 
-static uint32_t ReadBulkCommon(uint64_t handle, uint64_t ptr, void* buffer, uint32_t toRead)
+static std::atomic<uint32_t> g_readBulkLogCount{0};
+
+static uint32_t ReadBulkCommon(uint64_t handle, uint64_t ptr, void* buffer, uint32_t toRead, const char* via)
 {
     std::lock_guard<std::mutex> lock(g_handleMutex);
     auto it = g_openHandles.find(handle);
@@ -720,20 +722,25 @@ static uint32_t ReadBulkCommon(uint64_t handle, uint64_t ptr, void* buffer, uint
     uint64_t avail = vf.data.size() - ptr;
     uint32_t n = (toRead < avail) ? toRead : static_cast<uint32_t>(avail);
     std::memcpy(buffer, vf.data.data() + ptr, n);
+    if (g_readBulkLogCount.fetch_add(1) < 10)
+    {
+        Log("READ %s 0x%08X: ptr=%llu toRead=%u size=%zu -> returned=%u",
+            via, vf.hash, static_cast<unsigned long long>(ptr), toRead, vf.data.size(), n);
+    }
     return n;
 }
 
 static uint32_t Hook_ReadBulk(void* self, uint64_t handle, uint64_t ptr, void* buffer, uint32_t toRead)
 {
     if (IsOurHandle(handle))
-        return ReadBulkCommon(handle, ptr, buffer, toRead);
+        return ReadBulkCommon(handle, ptr, buffer, toRead, "ReadBulk");
     return g_origReadBulk(self, handle, ptr, buffer, toRead);
 }
 
 static uint32_t Hook_ReadBulkOverlapped(void* self, uint64_t handle, uint64_t ptr, void* buffer, uint32_t toRead)
 {
     if (IsOurHandle(handle))
-        return ReadBulkCommon(handle, ptr, buffer, toRead);
+        return ReadBulkCommon(handle, ptr, buffer, toRead, "ReadBulkOverlapped");
     return g_origReadBulkOverlapped(self, handle, ptr, buffer, toRead);
 }
 
