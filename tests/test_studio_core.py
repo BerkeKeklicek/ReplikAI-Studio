@@ -175,6 +175,9 @@ def test_project_db_human_edit_protection_and_json_roundtrip(tmp_path: Path) -> 
 
     json_file = tmp_path / "export.json"
     assert db.export_json(json_file) == 2
+    by_file = db.get_translated_map_by_file()
+    assert by_file["global.gxt2"][0x11111111] == "Hikaye Modu"
+    assert by_file["arm1aud.gxt2"][0x22222222] == "~y~Lamar~s~'ı takip et."
 
 
 @pytest.mark.skipif(

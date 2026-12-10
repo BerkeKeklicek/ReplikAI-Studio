@@ -273,6 +273,17 @@ class ProjectDatabase:
             ).fetchall()
         return {int(kh): tr for kh, tr in rows}
 
+    def get_translated_map_by_file(self) -> Dict[str, Dict[int, str]]:
+        """Returns {file_name: {key_hash: translated_text}} for all translated entries."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT file_name, key_hash, translated_text FROM entries WHERE translated_text != ''"
+            ).fetchall()
+        by_file: Dict[str, Dict[int, str]] = {}
+        for fn, kh, tr in rows:
+            by_file.setdefault(str(fn).lower(), {})[int(kh)] = tr
+        return by_file
+
     def get_custom_glossary(self) -> Dict[str, str]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
