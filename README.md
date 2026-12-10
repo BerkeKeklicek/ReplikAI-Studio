@@ -14,6 +14,7 @@
 
 **İnternetten kapalı kutu `.exe` yama kurucuları indirmeden, ücretli yapay zeka token'ı harcamadan ve oyun sırasında arka planda hiçbir program çalıştırmadan; PC hikaye oyunlarının kendi dil arşivlerini ayıklayıp Türkçeye çeviren, düzenleyen ve oyuna doğal Türkçe yama olarak kuran açık kaynaklı masaüstü yerelleştirme stüdyosu.**
 
+[Ekran Görüntüleri](#-oyun-içi-ekran-görüntüleri-doğal-türkçe-yama) •
 [Vizyon & Karşılaştırma](#-neden-doğal-dosya-yaması) •
 [Güvenlik Manifestosu](#%EF%B8%8F-sıfır-dış-binary-güvenlik-manifestosu) •
 [Çoklu Oyun Motoru Mimarisi](#-modüler-çoklu-oyun-motoru-mimarisi) •
@@ -21,6 +22,27 @@
 [Kurulum & Kullanım](#%EF%B8%8F-kurulum-ve-3-adımda-yama-üretimi) •
 [Proje Yapısı](#%EF%B8%8F-proje-yapısı) •
 [SSS](#-sıkça-sorulan-sorular-sss)
+
+</div>
+
+---
+
+## 📸 Oyun İçi Ekran Görüntüleri (Doğal Türkçe Yama)
+
+> Aşağıdaki ekran görüntülerinin tamamı **ReplikAI Türkçe Yama Stüdyosu** ile sıfır harici araç, sıfır ücretli API token'ı ve oyun sırasında **%0 FPS kaybı** ile üretilip doğrudan oyunun kendi motoruna işlenen doğal Türkçe yamalardan alınmıştır.
+
+### 🤠 Red Dead Redemption 2 — RPF8 + TFIT2 + RSC8 `.yldb` + Yerel C++ VFS Yönlendirici
+*(Orijinal RSA-2048 imzalı `.rpf` arşivlerine **0 bayt dokunmadan**, kutucuksuz orijinal Western fontu ve 0 ms yerel arayüz/altyazı tepkisi)*
+
+| Ana Menü (Doğal Türkçe Arayüz & Tuş İkonları) | Duraklatma Menüsü (Orijinal Font & Kutucuksuz) |
+| :---: | :---: |
+| ![RDR 2 Ana Menü Türkçe](docs/screenshots/rdr2_main_menu.jpg) | ![RDR 2 Duraklatma Menüsü Türkçe](docs/screenshots/rdr2_pause_menu.jpg) |
+
+<div align="center">
+
+**Oyun İçi Diyalog Altyazıları & Etkileşim Komutları (`0 ms` — Oyunun Kendi Motorundan)**
+
+![RDR 2 Oyun İçi Altyazı ve Etkileşim Türkçe](docs/screenshots/rdr2_camp_dialogue.jpg)
 
 </div>
 
