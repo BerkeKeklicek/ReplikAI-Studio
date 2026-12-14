@@ -306,22 +306,123 @@ UNIVERSE_PROPER_NOUNS: Dict[str, List[str]] = {
         "Lincoln Clay",
         "Sal Marcano",
         "John Donovan",
-        # Mafia: The Old Country (1900s Sicily)
+        # Mafia: The Old Country (1900s Sicily — Full Official Cast, Dons, Towns & Lore)
+        "The Old Country",
         "Enzo Favara",
         "Enzo",
         "Don Torrisi",
         "Bernardo Torrisi",
+        "Villa Torrisi",
         "Torrisi",
         "Isabella Torrisi",
         "Isabella",
         "Cesare Massaro",
         "Cesare",
         "Luca Trapani",
+        "Luca",
+        "Don Galante",
+        "Fratelli Galante Tonnara",
+        "Galante",
+        "Leo Galante",
+        "Leo",
+        "Don Spadaro",
+        "Spadaro",
+        "Baron Fontanella",
+        "Fontanella",
+        "Villa Ludovici",
+        "Ludovici",
+        "Major D'Amico",
+        "D'Amico",
+        "Father Clemente",
+        "Father Ciccone",
+        "Farmer Fichera",
+        "Fichera",
+        "Il Merlo",
+        "L'Ombra",
         "Tino",
+        "Gaetano",
+        "Salieri",
+        "Alfio",
+        "Alfonso",
+        "Achille",
+        "Arnaldo",
+        "Bartolomeo",
+        "Benedetta",
+        "Brunello",
+        "Caccini",
+        "Calogero",
+        "Camillo",
+        "Carmelo",
+        "Clarissa",
+        "Concetta",
+        "Costa",
+        "Domenico",
+        "Enrico",
+        "Fede",
+        "Felice",
+        "Flavio",
+        "Franco",
+        "Gaspare",
+        "Gennaro",
+        "Gesualdo",
+        "Giancarlo",
+        "Giovanna",
+        "Giuseppe",
+        "Guido",
+        "Ignazio",
+        "Isidoro",
+        "Lorenzetti",
+        "Manuele",
+        "Mazzone",
+        "Paolo Messina",
+        "Messina",
+        "Nunzia",
+        "Pasquale",
+        "Pietro",
+        "Ramú",
+        "Rosalia",
+        "Rosaria",
+        "Salvatore",
+        "Santino",
+        "Sebastiano",
+        "Signor Affini",
+        "Signor Banaglio",
+        "Signor Bucello",
+        "Signor LaPaglia",
+        "Signor Leotta",
+        "Affini",
+        "Simone",
+        "Tonio",
+        "Valentina",
+        "Valerio",
+        "Vincenzo",
+        "Vittorio",
+        # Sicilian Towns, Landmarks & Authentic Terms
         "San Celeste",
         "Valle Dorata",
+        "Porto Almaro",
+        "Collezolfo",
+        "Fiumansa",
+        "Fonderia Marconato",
+        "Bar Caffè Ginevra",
+        "Giambaressi",
+        "Umfredo Anquetil",
+        "L'Antica Riva",
+        "L’Antica Riva",
+        "Monte dei Quattro Venti",
+        "Baia di Vedetta",
+        "Isola Cantunara",
+        "Lago Efesto",
+        "Capo Francesco de Paola",
         "Cosa Nostra",
         "Fratellanza",
+        "Carusu",
+        "Cuvirnativi",
+        "Riviritissimu",
+        "Trinacria",
+        "Dinari",
+        "Lupara",
+        "Cantastoria",
     ],
 }
 
@@ -345,6 +446,7 @@ class AutoLoreGlossary:
         # Sort longest first so "Franklin Clinton" matches before "Franklin"
         nouns.sort(key=len, reverse=True)
         self.proper_nouns = nouns
+        self._proper_noun_set = set(nouns)
         escaped = [re.escape(n) for n in nouns if len(n) >= 3]
         self._noun_re = (
             re.compile(r"\b(?:" + "|".join(escaped) + r")\b")
@@ -354,6 +456,15 @@ class AutoLoreGlossary:
 
     def lookup_exact(self, text: str) -> str | None:
         s = text.strip()
+        if not s:
+            return None
+        # Standalone proper nouns (or proper nouns with trailing punctuation like "Enzo..." / "Don Torrisi.")
+        # must NEVER be sent to MT where "Dutch" -> "Hollandaca" or "Leo" -> "Aslan"!
+        if s in self._proper_noun_set:
+            return s
+        core = s.rstrip(".!?…")
+        if core and core in self._proper_noun_set:
+            return s
         direct = self.exact_map.get(s)
         if direct is not None:
             return direct

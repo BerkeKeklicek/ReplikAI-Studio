@@ -132,6 +132,21 @@ def test_glossary_exact_ui_and_proper_nouns() -> None:
     assert "Los Santos Customs" in restored
     assert "Vinewood" in restored
 
+    # Verify Mafia: The Old Country & RDR 2 standalone character names NEVER get sent to MT
+    gm = AutoLoreGlossary("mafia")
+    for exact_name in ("Dutch", "Leo", "Fede", "Felice", "Costa", "Il Merlo", "Enzo...", "Don Torrisi.", "Cuvirnativi."):
+        assert gm.lookup_exact(exact_name) == exact_name
+
+    # Verify Hangar 13 H13Lexicon [delay:2.7] and UE5 </> RichText tags lock & restore cleanly
+    h13_src = "[delay:2.7]Follow <BoldText>Leo</> to Villa Torrisi <input context='IMC_CQC' action='IA_DuelDodge'/>."
+    h13_locked = lock_tags(h13_src)
+    assert "[delay:2.7]" not in h13_locked.masked_text
+    assert "</>" not in h13_locked.masked_text
+    h13_restored = unlock_and_verify_tags(h13_locked.masked_text.replace("Follow", "Takip et:"), h13_locked.tags, h13_src)
+    assert "[delay:2.7]" in h13_restored
+    assert "<BoldText>Leo</>" in h13_restored
+    assert "<input context='IMC_CQC' action='IA_DuelDodge'/>" in h13_restored
+
 
 def test_unreal_locres_v2_and_override_pak_roundtrip() -> None:
     entries = [

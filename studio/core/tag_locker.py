@@ -19,7 +19,9 @@ from typing import List
 _TAG_PATTERN = re.compile(
     r"(?:"
     r"~[A-Za-z0-9_]+~"                         # Rockstar RAGE tags (~y~, ~s~, ~INPUT_VEH_EXIT~, ~1~)
-    r"|<[^>]{1,120}>"                          # Scaleform / RE Engine / UE RichText HTML/XML tags (<C>, </C>, <BR/>, <ICON ...>)
+    r"|<[^>]{1,240}>"                          # Scaleform / RE Engine / UE5 RichText tags (</>, <BoldText>, <input .../>)
+    r"|\[delay:[0-9.]+\]"                      # Hangar 13 H13Lexicon subtitle timing tags ([delay:2.7])
+    r"|\[(?:CINE|outdated)\]"                  # Hangar 13 cutscene / string control markers
     r"|\{[0-9A-Za-z_.:-]{1,48}\}"              # Format placeholders ({0}, {Player}, {Key:Jump})
     r"|%(?:\d+\$)?[-+0# ]*\d*(?:\.\d+)?[sdifxX]"  # printf tokens (%s, %d, %1$s, %.2f)
     r"|\\[rn]"                                 # Escaped newline sequences (\n, \r)
