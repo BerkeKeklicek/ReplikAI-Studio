@@ -98,15 +98,24 @@ class ZeroTokenBatchTranslator:
     def _translate_raw_gtx(self, text: str) -> str:
         sess = self._get_session()
         last_err: Optional[Exception] = None
+        use_post = len(text) > 1600
         for attempt in range(4):
             url = self._next_host()
             try:
                 if url.endswith("/t"):
-                    resp = sess.get(
-                        url,
-                        params={"client": "dict-chrome-ex", "sl": "en", "tl": "tr", "q": text},
-                        timeout=10.0,
-                    )
+                    if use_post:
+                        resp = sess.post(
+                            url,
+                            params={"client": "dict-chrome-ex", "sl": "en", "tl": "tr"},
+                            data={"q": text},
+                            timeout=12.0,
+                        )
+                    else:
+                        resp = sess.get(
+                            url,
+                            params={"client": "dict-chrome-ex", "sl": "en", "tl": "tr", "q": text},
+                            timeout=12.0,
+                        )
                     resp.raise_for_status()
                     data = resp.json()
                     if isinstance(data, list) and data:
@@ -115,18 +124,30 @@ class ZeroTokenBatchTranslator:
                             return str(first[0])
                         return str(first)
                 else:
-                    resp = sess.get(
-                        url,
-                        params={"client": "gtx", "sl": "en", "tl": "tr", "dt": "t", "q": text},
-                        timeout=10.0,
-                    )
+                    if use_post:
+                        resp = sess.post(
+                            url,
+                            params={"client": "gtx", "sl": "en", "tl": "tr", "dt": "t"},
+                            data={"q": text},
+                            timeout=12.0,
+                        )
+                    else:
+                        resp = sess.get(
+                            url,
+                            params={"client": "gtx", "sl": "en", "tl": "tr", "dt": "t", "q": text},
+                            timeout=12.0,
+                        )
                     resp.raise_for_status()
                     data = resp.json()
                     if isinstance(data, list) and data and isinstance(data[0], list):
                         return "".join(str(seg[0]) for seg in data[0] if seg and seg[0] is not None)
             except Exception as exc:
                 last_err = exc
-                time.sleep(0.18 * (attempt + 1))
+                # Switch to POST on 414/400 URI-too-long and back off cleanly on 429 rate-limit
+                if "414" in str(exc) or "400" in str(exc):
+                    use_post = True
+                delay = 1.2 * (attempt + 1) if "429" in str(exc) else 0.25 * (attempt + 1)
+                time.sleep(delay)
         if last_err:
             raise last_err
         return text
@@ -209,9 +230,12 @@ class ZeroTokenBatchTranslator:
                     results[src] = (final_tr.strip() or src, "ai_translated")
             else:
                 joined = _BATCH_SEP.join(item[2].replace("\n", " [[#NL#]] ") for item in mt_items)
-                translated_joined = self._translate_raw(joined)
+                try:
+                    translated_joined = self._translate_raw(joined)
+                except Exception:
+                    translated_joined = ""
                 import re
-                parts = re.split(r"\s*\[\[\s*#RPLK#\s*\]\]\s*", translated_joined)
+                parts = re.split(r"\s*\[\[\s*#RPLK#\s*\]\]\s*", translated_joined) if translated_joined else []
                 if len(parts) == len(mt_items):
                     for (src, locked, _, saved_nouns), part in zip(mt_items, parts):
                         unwrapped = re.sub(r"\s*\[\[\s*#NL#\s*\]\]\s*", "\n", part).strip()
@@ -219,11 +243,14 @@ class ZeroTokenBatchTranslator:
                         final_tr = unlock_and_verify_tags(restored_nouns, locked.tags, src)
                         results[src] = (final_tr.strip() or src, "ai_translated")
                 else:
-                    # Fallback to safe 1-by-1 if MT merged a separator
+                    # Fallback to safe 1-by-1 if MT merged a separator or hit a batch limit
                     for src, locked, noun_masked, saved_nouns in mt_items:
                         if self._cancel_event.is_set():
                             break
-                        raw = self._translate_raw(noun_masked)
+                        try:
+                            raw = self._translate_raw(noun_masked)
+                        except Exception:
+                            raw = noun_masked
                         restored_nouns = self.glossary.restore_nouns(raw, saved_nouns)
                         final_tr = unlock_and_verify_tags(restored_nouns, locked.tags, src)
                         results[src] = (final_tr.strip() or src, "ai_translated")
@@ -254,19 +281,52 @@ class ZeroTokenBatchTranslator:
                 on_progress(prog)
             return prog
 
-        chunks: List[List[str]] = [
-            sources[i : i + self.batch_size] for i in range(0, total_unique, self.batch_size)
-        ]
+        # Build character-budget-aware chunks (<= 22 items AND <= 2,200 chars) so long
+        # collectible letters/notes never trigger HTTP 414 URI-Too-Long errors!
+        chunks: List[List[str]] = []
+        cur_chunk: List[str] = []
+        cur_chars = 0
+        for s in sources:
+            s_len = len(s) + len(_BATCH_SEP)
+            if cur_chunk and (len(cur_chunk) >= self.batch_size or cur_chars + s_len > 2200):
+                chunks.append(cur_chunk)
+                cur_chunk = []
+                cur_chars = 0
+            cur_chunk.append(s)
+            cur_chars += s_len
+        if cur_chunk:
+            chunks.append(cur_chunk)
 
         t0 = time.perf_counter()
         done_unique = 0
         applied_rows = 0
         sample = ""
 
+        # Use a bounded sliding window of in-flight futures so cancel/error never blocks waiting
+        # for thousands of queued chunks in ThreadPoolExecutor.shutdown(wait=True)!
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers)
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                future_map = {pool.submit(self._translate_chunk, ch): ch for ch in chunks}
-                for fut in concurrent.futures.as_completed(future_map):
+            chunk_iter = iter(chunks)
+            in_flight: set[concurrent.futures.Future] = set()
+            max_in_flight = max(2, self.max_workers * 2)
+
+            def _refill() -> None:
+                while len(in_flight) < max_in_flight and not self._cancel_event.is_set():
+                    try:
+                        nxt = next(chunk_iter)
+                    except StopIteration:
+                        break
+                    in_flight.add(pool.submit(self._translate_chunk, nxt))
+
+            _refill()
+            while in_flight:
+                if self._cancel_event.is_set():
+                    break
+                done_set, in_flight = concurrent.futures.wait(
+                    in_flight,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for fut in done_set:
                     if self._cancel_event.is_set():
                         break
                     triples = fut.result()
@@ -288,7 +348,10 @@ class ZeroTokenBatchTranslator:
                                 current_sample=sample,
                             )
                         )
+                _refill()
         except Exception as exc:
+            self._cancel_event.set()
+            pool.shutdown(wait=False, cancel_futures=True)
             elapsed = max(0.001, time.perf_counter() - t0)
             err_prog = BatchProgress(
                 done_unique=done_unique,
@@ -302,6 +365,8 @@ class ZeroTokenBatchTranslator:
             if on_progress:
                 on_progress(err_prog)
             return err_prog
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         elapsed = max(0.001, time.perf_counter() - t0)
         final_prog = BatchProgress(
