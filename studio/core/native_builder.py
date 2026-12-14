@@ -36,6 +36,9 @@ RDR2_VFS_CPP = RDR2_VFS_DIR / "version_vfs.cpp"
 RDR2_VFS_DEF = RDR2_VFS_DIR / "version.def"
 RDR2_VFS_DLL_OUT = NATIVE_DIR / "bin" / "rdr2_version.dll"
 
+OOZ_DIR = NATIVE_DIR / "OozDecompress"
+OOZ_DLL_OUT = NATIVE_DIR / "bin" / "ooz.dll"
+
 
 def find_dotnet_exe() -> Optional[Path]:
     which_dotnet = shutil.which("dotnet")
@@ -272,4 +275,80 @@ def ensure_rdr2_vfs_dll_built(force: bool = False) -> Path:
         "RDR 2 yerel C++ VFS yönlendirici derlenemedi. Resmi PyPI 'ziglang' paketi "
         "(pip install ziglang) veya Visual C++ Build Tools gereklidir.\n"
         f"Detay:\n{proc.stdout}\n{proc.stderr}"
+    )
+
+
+def _is_ooz_stale() -> bool:
+    if not OOZ_DLL_OUT.exists():
+        return True
+    dll_mtime = OOZ_DLL_OUT.stat().st_mtime
+    for src in OOZ_DIR.glob("*.*"):
+        if src.suffix.lower() in (".cpp", ".h") and src.stat().st_mtime > dll_mtime:
+            return True
+    return False
+
+
+def ensure_ooz_dll_built(force: bool = False) -> Path:
+    """Compiles 100% open-source native/OozDecompress (Kraken/Mermaid/Selkie/Leviathan) into ooz.dll."""
+    if not force and not _is_ooz_stale():
+        return OOZ_DLL_OUT
+
+    srcs = [OOZ_DIR / "kraken.cpp", OOZ_DIR / "bitknit.cpp", OOZ_DIR / "lzna.cpp"]
+    if not all(p.exists() for p in srcs):
+        raise RuntimeError(f"Açık kaynak Ooz kaynak dosyaları eksik: {OOZ_DIR}")
+
+    OOZ_DLL_OUT.parent.mkdir(parents=True, exist_ok=True)
+    zig_cmd = [
+        sys.executable,
+        "-m",
+        "ziglang",
+        "c++",
+        "-target",
+        "x86_64-windows-gnu",
+        "-shared",
+        "-O2",
+        "-msse4.1",
+        "-DOOZ_BUILD_DLL=1",
+        "-Wno-everything",
+        "-static-libgcc",
+        "-static-libstdc++",
+        "-s",
+        "-I",
+        str(OOZ_DIR),
+        *[str(p) for p in srcs],
+        "-o",
+        str(OOZ_DLL_OUT),
+    ]
+    proc = subprocess.run(
+        zig_cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode == 0 and OOZ_DLL_OUT.exists():
+        return OOZ_DLL_OUT
+
+    vcvars = find_vcvars64()
+    if vcvars is not None:
+        src_args = " ".join(f'"{p}"' for p in srcs)
+        build_cmd = (
+            f'call "{vcvars}" >nul && '
+            f'cl.exe /nologo /O2 /MT /EHsc /DOOZ_BUILD_DLL=1 /I"{OOZ_DIR}" /LD {src_args} '
+            f'/Fe:"{OOZ_DLL_OUT}" /Fo:"{OOZ_DLL_OUT.parent}\\"'
+        )
+        mproc = subprocess.run(
+            ["cmd.exe", "/c", build_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if mproc.returncode == 0 and OOZ_DLL_OUT.exists():
+            return OOZ_DLL_OUT
+
+    raise RuntimeError(
+        f"Açık kaynak Ooz (Oodle) C++ çözücü derlenemedi:\n{proc.stdout}\n{proc.stderr}"
     )

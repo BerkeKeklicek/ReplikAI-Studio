@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -41,6 +42,7 @@ from studio.core.batch_translator import BatchProgress, ZeroTokenBatchTranslator
 from studio.core.glossary import EXACT_UI_TRANSLATIONS, UNIVERSE_PROPER_NOUNS
 from studio.core.native_builder import RAGE_CLI_EXE, ensure_rage_cli_built, find_dotnet_exe
 from studio.core.project_db import LocalizationRow, ProjectDatabase
+from studio.core.ue_pak_reader import parse_aes_key_string, save_ue_aes_key
 from studio.engines.base_engine import BasePatchEngine, DetectedGame, discover_installed_games
 from studio.engines.other_engines import CapcomReEnginePlugin, UnrealLocresEngine
 from studio.engines.rage_gta5 import RageGta5Engine
@@ -289,6 +291,10 @@ class MainWindow(QMainWindow):
         btn_browse.clicked.connect(self._browse_game_folder)
         btn_rescan = QPushButton("🔄 Bilgisayarı Tara")
         btn_rescan.clicked.connect(self.refresh_detected_games)
+        self.btn_ue_aes = QPushButton("🔑 UE AES Anahtarı")
+        self.btn_ue_aes.setToolTip("Şifreli Unreal Engine 4/5 .pak oyunları için 256-bit AES (0x...) anahtarı tanımlayın")
+        self.btn_ue_aes.clicked.connect(self._prompt_ue_aes_key)
+        row_sel.addWidget(self.btn_ue_aes)
         row_sel.addWidget(btn_browse)
         row_sel.addWidget(btn_rescan)
         cg_lay.addLayout(row_sel)
@@ -398,6 +404,20 @@ class MainWindow(QMainWindow):
         act_row.addWidget(self.btn_restore)
         lay.addLayout(act_row)
 
+        # Shareable .replikai Patch Package Bar (Friend-to-Friend 1-Click Sharing)
+        share_row = QHBoxLayout()
+        share_row.setSpacing(10)
+        lbl_share = QLabel("🤝 Arkadaşla Paylaşılabilir Yama Paketi (Telifsiz Sadece Çeviri):")
+        lbl_share.setStyleSheet("color: #8b949e; font-size: 12px;")
+        btn_pkg_export = QPushButton("📦 .replikai Yama Paketi Dışa Aktar")
+        btn_pkg_export.clicked.connect(self._export_replikai_pkg)
+        btn_pkg_import = QPushButton("📥 .replikai Yama Paketi İçe Aktar")
+        btn_pkg_import.clicked.connect(self._import_replikai_pkg)
+        share_row.addWidget(lbl_share, 1)
+        share_row.addWidget(btn_pkg_export)
+        share_row.addWidget(btn_pkg_import)
+        lay.addLayout(share_row)
+
         # Progress + Sample
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
@@ -441,10 +461,10 @@ class MainWindow(QMainWindow):
         btn_search = QPushButton("Ara / Yenile")
         btn_search.clicked.connect(self._reset_and_load_table)
 
-        btn_export = QPushButton("📤 JSON Dışa Aktar")
-        btn_export.clicked.connect(self._export_json)
-        btn_import = QPushButton("📥 JSON İçe Aktar")
-        btn_import.clicked.connect(self._import_json)
+        btn_export = QPushButton("📤 Paket / JSON Dışa Aktar")
+        btn_export.clicked.connect(self._export_replikai_pkg)
+        btn_import = QPushButton("📥 Paket / JSON İçe Aktar")
+        btn_import.clicked.connect(self._import_replikai_pkg)
 
         filter_row.addWidget(self.txt_search, 2)
         filter_row.addWidget(self.cmb_file_filter, 1)
@@ -578,6 +598,15 @@ class MainWindow(QMainWindow):
                 "🌍 %100 Tam Kapsam — Tüm Hikaye + Altyazılar + Yan Görevler (4.249 .yldb Dosya)",
                 "full",
             )
+        elif engine_id == "unreal_locres":
+            self.cmb_scope.addItem(
+                "⚡ Ana Oyun — Tüm Menü + Hikaye + Altyazılar (Game.locres — Önerilen)",
+                "core",
+            )
+            self.cmb_scope.addItem(
+                "🌍 %100 Tam Kapsam — Motor & Üçüncü Parti Eklentiler Dahil (Tüm .locres)",
+                "full",
+            )
         else:
             self.cmb_scope.addItem(
                 "⚡ Ana Menü + Telefon + Ana Hikaye Görevleri (Hızlı Test Önerilen)",
@@ -593,11 +622,20 @@ class MainWindow(QMainWindow):
             )
         self.cmb_scope.blockSignals(False)
 
+        # Unreal Engine 4/5 games ship Unicode TrueType/OpenType fonts -> default to Full UTF-8;
+        # Rockstar RAGE uses scaleform EFIGS bitmap/vector fonts -> default to Safe EFIGS.
+        target_font = "full_utf8" if engine_id == "unreal_locres" else "efigs_safe"
+        f_idx = self.cmb_font_mode.findData(target_font)
+        if f_idx >= 0:
+            self.cmb_font_mode.setCurrentIndex(f_idx)
+
     def _on_game_selected(self, idx: int) -> None:
         if idx < 0 or idx >= len(self.detected_games):
             return
         self.active_game = self.detected_games[idx]
         self._update_scope_choices(self.active_game.engine_id)
+        if hasattr(self, "btn_ue_aes"):
+            self.btn_ue_aes.setEnabled(self.active_game.engine_id == "unreal_locres")
         self.lbl_engine_info.setText(
             f"Motor: {self.active_game.engine_label}  |  Evren Sözlüğü: {self.active_game.universe_profile.upper()}  |  "
             f"{self.active_game.notes}"
@@ -638,8 +676,12 @@ class MainWindow(QMainWindow):
                 f"⭐ {RDR2_GLOBAL_YLDB} (global.yldb — Ana Menü / Kamp / Harita / HUD)",
                 RDR2_GLOBAL_YLDB,
             )
+        ue_game_locres = [f for f in files if f.lower().endswith("/game.locres")]
+        for gf in ue_game_locres:
+            self.cmb_file_filter.addItem(f"⭐ {gf} (Ana Oyun Metinleri)", gf)
+        pinned = {"global.gxt2", RDR2_GLOBAL_YLDB, *ue_game_locres}
         for f in files:
-            if f not in ("global.gxt2", RDR2_GLOBAL_YLDB):
+            if f not in pinned:
                 self.cmb_file_filter.addItem(f, f)
         self.cmb_file_filter.blockSignals(False)
 
@@ -807,7 +849,97 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self._set_busy(False)
         self.append_log(f"[HATA] {err}")
+        if "AES-256" in err and self.active_game and self.active_game.engine_id == "unreal_locres":
+            if self._prompt_ue_aes_key():
+                self._start_extraction()
+                return
         QMessageBox.critical(self, "İşlem Hatası", err)
+
+    def _prompt_ue_aes_key(self) -> bool:
+        if not self.active_game:
+            return False
+        raw, ok = QInputDialog.getText(
+            self,
+            "🔑 Unreal Engine 4/5 AES-256 Anahtarı",
+            f"'{self.active_game.title}' için 64 haneli (0x...) AES-256 Pak anahtarını girin:\n"
+            "(Anahtar yerel bilgisayarınıza kaydedilir, bir daha sorulmaz.)",
+        )
+        if not ok or not raw.strip():
+            return False
+        try:
+            key_bytes = parse_aes_key_string(raw)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Geçersiz Anahtar", str(exc))
+            return False
+        slug = self.ue_engine.slug_for(self.active_game.install_dir)
+        save_ue_aes_key(slug, key_bytes)
+        det = self.ue_engine.detect(self.active_game.install_dir)
+        if det is not None:
+            self.active_game.notes = det.notes
+            self.lbl_engine_info.setText(
+                f"Motor: {self.active_game.engine_label}  |  Evren Sözlüğü: {self.active_game.universe_profile.upper()}  |  "
+                f"{self.active_game.notes}"
+            )
+        self.append_log(f"[UE AES] '{self.active_game.title}' için AES-256 anahtarı yerel olarak kaydedildi.")
+        return True
+
+    def _export_replikai_pkg(self) -> None:
+        if not self.active_db or not self.active_game:
+            return
+        slug = self.active_game.title.lower().replace(" ", "_").replace(":", "")
+        default_name = f"{slug}_turkce_yama.replikai"
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Paylaşılabilir Türkçe Yama Paketini Kaydet",
+            default_name,
+            "ReplikAI Yama Paketi (*.replikai);;JSON Çeviri Dosyası (*.json)",
+        )
+        if not path:
+            return
+        if path.lower().endswith(".json") or "JSON" in selected_filter and not path.lower().endswith(".replikai"):
+            cnt = self.active_db.export_json(path)
+        else:
+            if not path.lower().endswith(".replikai"):
+                path += ".replikai"
+            cnt = self.active_db.export_replikai_package(
+                path,
+                game_title=self.active_game.title,
+                engine_id=self.active_game.engine_id,
+            )
+        QMessageBox.information(
+            self,
+            "Yama Paketi Hazır",
+            f"{cnt:,} Türkçe satır telifsiz paket olarak kaydedildi:\n{path}\n\n"
+            "Bu dosyayı arkadaşınıza gönderebilirsiniz; arkadaşınız '1️⃣ Ayıkla' sonrası bu paketi "
+            "içe aktarıp beklemeden '3️⃣ Oyuna Kur' yapabilir!",
+        )
+
+    def _import_replikai_pkg(self) -> None:
+        if not self.active_db:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "ReplikAI Yama Paketi veya JSON İçe Aktar",
+            "",
+            "Yama Paketleri (*.replikai *.json);;Tüm Dosyalar (*.*)",
+        )
+        if not path:
+            return
+        try:
+            res = self.active_db.import_replikai_package(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "İçe Aktarma Hatası", str(exc))
+            return
+        self._refresh_stats_ui()
+        self._load_table_rows()
+        self._refresh_glossary_preview()
+        QMessageBox.information(
+            self,
+            "Yama Paketi Yüklendi",
+            f"Paket başarıyla uygulandı ({res['updated']:,} eşleşen satır güncellendi, "
+            f"{res['glossary_added']} özel sözlük terimi eklendi).\n\n"
+            "Şimdi doğrudan '3️⃣ Türkçe Yamayı Oyuna Kur' butonuna tıklayabilirsiniz!",
+        )
 
     # --- Tab 2: Live CAT Table Editor ---
     def _reset_and_load_table(self) -> None:

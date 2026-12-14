@@ -8,6 +8,7 @@ and JSON export/import.
 
 from __future__ import annotations
 
+import gzip
 import json
 import sqlite3
 import threading
@@ -284,6 +285,15 @@ class ProjectDatabase:
             by_file.setdefault(str(fn).lower(), {})[int(kh)] = tr
         return by_file
 
+    def get_translated_label_map(self, file_name: str) -> Dict[str, str]:
+        """Returns {key_label: translated_text} for a specific localization file (used by UE .locres)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT key_label, translated_text FROM entries WHERE file_name = ? AND translated_text != ''",
+                (file_name,),
+            ).fetchall()
+        return {str(lbl): str(tr) for lbl, tr in rows if lbl and tr}
+
     def get_custom_glossary(self) -> Dict[str, str]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
@@ -345,3 +355,96 @@ class ProjectDatabase:
                 updates,
             )
             return cur.rowcount
+
+    def export_replikai_package(
+        self,
+        out_path: Path | str,
+        game_title: str = "",
+        engine_id: str = "",
+    ) -> int:
+        """Exports a compact, copyright-free `.replikai` shareable Turkish translation package."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT file_name, key_hash, key_label, source_text, translated_text, status "
+                "FROM entries WHERE translated_text != ''"
+            ).fetchall()
+            gloss = conn.execute(
+                "SELECT source_term, target_term FROM custom_glossary ORDER BY source_term"
+            ).fetchall()
+
+        pkg = {
+            "format": "replikai-patch-v1",
+            "game_title": game_title or self.get_meta("game_title", ""),
+            "engine_id": engine_id or self.get_meta("engine_id", ""),
+            "exported_at": int(time.time()),
+            "entry_count": len(rows),
+            "custom_glossary": {r[0]: r[1] for r in gloss},
+            "entries": [
+                [r[0], int(r[1]), r[2], r[3], r[4], r[5]]
+                for r in rows
+            ],
+        }
+        raw_bytes = json.dumps(pkg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        with gzip.open(Path(out_path), "wb", compresslevel=6) as gf:
+            gf.write(raw_bytes)
+        return len(rows)
+
+    def import_replikai_package(self, in_path: Path | str) -> Dict[str, int | str]:
+        """Imports a `.replikai` (or legacy `.json`) translation package into the current game DB."""
+        p = Path(in_path)
+        raw = p.read_bytes()
+        if raw[:2] == b"\x1f\x8b":
+            text = gzip.decompress(raw).decode("utf-8")
+        else:
+            text = raw.decode("utf-8")
+
+        data = json.loads(text)
+        if isinstance(data, list):
+            count = self.import_json(p)
+            return {"updated": count, "glossary_added": 0, "game_title": ""}
+
+        if not isinstance(data, dict) or data.get("format") != "replikai-patch-v1":
+            raise ValueError("Geçersiz .replikai yama paketi formatı.")
+
+        gloss = data.get("custom_glossary", {})
+        gloss_added = 0
+        if isinstance(gloss, dict):
+            for k, v in gloss.items():
+                self.upsert_glossary_term(str(k), str(v))
+                gloss_added += 1
+
+        now = time.time()
+        by_label_updates = []
+        by_source_updates = []
+        for item in data.get("entries", []):
+            if not isinstance(item, list) or len(item) < 6:
+                continue
+            fn, _kh, lbl, src, tr, st = item[0], item[1], item[2], item[3], item[4], item[5]
+            tr_str = str(tr).strip()
+            if not tr_str:
+                continue
+            st_str = str(st or "human_edited")
+            if fn and lbl:
+                by_label_updates.append((tr_str, st_str, now, str(fn), str(lbl)))
+            if src:
+                by_source_updates.append((tr_str, st_str, now, str(src)))
+
+        updated = 0
+        with self._lock, self._connect() as conn:
+            if by_source_updates:
+                cur = conn.executemany(
+                    "UPDATE entries SET translated_text = ?, status = ?, updated_at = ? WHERE source_text = ?",
+                    by_source_updates,
+                )
+                updated += max(0, cur.rowcount)
+            if by_label_updates:
+                conn.executemany(
+                    "UPDATE entries SET translated_text = ?, status = ?, updated_at = ? WHERE file_name = ? AND key_label = ?",
+                    by_label_updates,
+                )
+
+        return {
+            "updated": updated,
+            "glossary_added": gloss_added,
+            "game_title": str(data.get("game_title", "")),
+        }

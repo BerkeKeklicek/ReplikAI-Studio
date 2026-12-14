@@ -24,12 +24,17 @@ from studio.core.locres_codec import (
     UE_PAK_MAGIC,
     build_locres_v2_bytes,
     build_unreal_override_pak,
+    build_unreal_override_pak_v11,
     parse_locres_bytes,
+    patch_locres_bytes,
 )
+from studio.core.native_builder import find_dotnet_exe
 from studio.core.project_db import ProjectDatabase
 from studio.core.re_msg_codec import encrypt_re_string_pool, xor_re_string_pool
 from studio.core.tag_locker import lock_tags, unlock_and_verify_tags
+from studio.core.ue_pak_reader import extract_locres_from_pak_folder, save_ue_aes_key, win_aes_ecb_decrypt, win_aes_ecb_encrypt
 from studio.core.yldb_codec import build_patched_yldb_bytes, parse_yldb_bytes
+from studio.engines.other_engines import UnrealLocresEngine
 from studio.engines.rage_gta5 import RageGta5Engine
 from studio.engines.rage_rdr2 import RageRdr2Engine
 
@@ -181,8 +186,8 @@ def test_project_db_human_edit_protection_and_json_roundtrip(tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(
-    not Path(r"C:\Program Files\Epic Games\GTAV\GTA5.exe").exists(),
-    reason="Local GTA 5 installation not present on this test runner",
+    not Path(r"C:\Program Files\Epic Games\GTAV\GTA5.exe").exists() or find_dotnet_exe() is None,
+    reason="Local GTA 5 installation or .NET runtime not present on this test runner",
 )
 def test_readonly_real_gta5_rpf7_scan_and_headless_ui() -> None:
     """Strictly READ-ONLY verification against local GTA 5 + headless Qt6 MainWindow."""
@@ -209,8 +214,8 @@ def test_readonly_real_gta5_rpf7_scan_and_headless_ui() -> None:
 
 
 @pytest.mark.skipif(
-    not Path(r"C:\Program Files\Epic Games\RedDeadRedemption2\RDR2.exe").exists(),
-    reason="Local RDR 2 installation not present on this test runner",
+    not Path(r"C:\Program Files\Epic Games\RedDeadRedemption2\RDR2.exe").exists() or find_dotnet_exe() is None,
+    reason="Local RDR 2 installation or .NET runtime not present on this test runner",
 )
 def test_readonly_real_rdr2_rpf8_scan_and_yldb_roundtrip() -> None:
     """Strictly READ-ONLY verification against local RDR 2 + RSC8 v5 YLDB codec."""
@@ -287,3 +292,88 @@ def test_yldb_rsc8_v5_synthetic_roundtrip() -> None:
     re_by_hash = {e.key_hash: e.text for e in reparsed}
     assert re_by_hash[0x00000002] == "Hikaye Modu"
     assert re_by_hash[0x00000003] == "Ata Bin (Sükrü)"
+
+
+def test_ue5_pak_v11_aes_roundtrip_and_replikai_package(tmp_path: Path) -> None:
+    """Verifies bit-exact UE5 Pak v11 builder (with AES-256 index) -> reader roundtrip and .replikai sharing."""
+    entries = [
+        LocresEntry("UI", "StartGame", 0xABCD1234, 0x11223344, "Start Story", namespace_hash=0x99887766),
+        LocresEntry("Subtitles", "Ch01_01", 0x55667788, 0x22334455, "Welcome to San Celeste, Enzo!", namespace_hash=0x77665544),
+    ]
+    orig_locres = build_locres_v2_bytes(entries, version=3)
+    patched_locres, replaced = patch_locres_bytes(
+        orig_locres,
+        {
+            "UI::StartGame": "Hikayeye Başla",
+            "Subtitles::Ch01_01": "San Celeste'ye hoş geldin, Enzo!",
+        },
+        font_mode="full_utf8",
+    )
+    assert replaced == 2
+    ver, reparsed = parse_locres_bytes(patched_locres)
+    assert ver == 3
+    assert reparsed[0].namespace_hash == 0x99887766
+    assert reparsed[0].key_hash == 0xABCD1234
+    assert reparsed[1].text == "San Celeste'ye hoş geldin, Enzo!"
+
+    aes_key = bytes(range(32))
+    assert win_aes_ecb_decrypt(aes_key, win_aes_ecb_encrypt(aes_key, b"0123456789ABCDEF")) == b"0123456789ABCDEF"
+
+    paks_dir = tmp_path / "MyGame" / "Content" / "Paks"
+    paks_dir.mkdir(parents=True)
+    pak_bytes = build_unreal_override_pak_v11(
+        {"MyGame/Content/Localization/Game/en/Game.locres": patched_locres},
+        mount_point="../../../",
+        pak_stem="pakchunk0-Windows",
+        aes_key=aes_key,
+    )
+    (paks_dir / "pakchunk0-Windows.pak").write_bytes(pak_bytes)
+
+    extracted, max_ver, needs_aes, _k = extract_locres_from_pak_folder(
+        paks_dir=paks_dir,
+        game_dir=tmp_path,
+        game_slug="test_mygame_tmp",
+        aes_key_override=aes_key,
+    )
+    assert max_ver == 11
+    assert needs_aes is True
+    assert extracted["MyGame/Content/Localization/Game/en/Game.locres"] == patched_locres
+
+    # Test .replikai shareable package roundtrip between two DBs (friend-to-friend sharing)
+    db_src = ProjectDatabase(tmp_path / "src.db")
+    db_src.bulk_upsert_extracted([("Game.locres", 1, "UI::StartGame", "Start Story", 1)])
+    db_src.apply_translations_by_source([("Start Story", "Hikayeye Başla", "human_edited")])
+    db_src.upsert_glossary_term("Fratellanza", "Kardeşlik")
+
+    pkg_path = tmp_path / "share.replikai"
+    assert db_src.export_replikai_package(pkg_path, game_title="Mafia Test", engine_id="unreal_locres") == 1
+
+    db_friend = ProjectDatabase(tmp_path / "friend.db")
+    db_friend.bulk_upsert_extracted([("Game.locres", 1, "UI::StartGame", "Start Story", 1)])
+    res = db_friend.import_replikai_package(pkg_path)
+    assert int(res["updated"]) >= 1
+    assert db_friend.get_translated_label_map("Game.locres")["UI::StartGame"] == "Hikayeye Başla"
+    assert db_friend.get_custom_glossary()["Fratellanza"] == "Kardeşlik"
+
+
+@pytest.mark.skipif(
+    not Path(r"C:\Program Files (x86)\Steam\steamapps\common\Mafia The Old Country").exists(),
+    reason="Local Mafia: The Old Country installation not present on this test runner",
+)
+def test_readonly_real_mafia_the_old_country_ue5_pak_v11() -> None:
+    """Strictly READ-ONLY verification against local Mafia: The Old Country UE5 Pak v11 + Oodle."""
+    mafia_dir = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Mafia The Old Country")
+    ue = UnrealLocresEngine()
+    det = ue.detect(mafia_dir)
+    assert det is not None
+    assert det.universe_profile == "mafia"
+    assert "UE5" in det.engine_label
+
+    from PySide6.QtWidgets import QApplication
+    from studio.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    assert any("Mafia The Old Country" in g.title for g in win.detected_games)
+    win.close()
+    _ = app

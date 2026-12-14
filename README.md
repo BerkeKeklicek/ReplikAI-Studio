@@ -104,7 +104,7 @@ Her oyun stüdyosu metinlerini farklı bir ikili (binary) formatta paketler. Rep
 | :--- | :--- | :--- | :--- |
 | **Rockstar RAGE (RPF7)** | `RPF7` (`NG 0x0FEFFFFF`) + İkili `2TXG (.gxt2)` + `JOAAT` Hash | GTA V (42 arşiv / 1.500+ `.gxt2` tablosu + DLC desteği) | ✅ **Tam Aktif (Oyun İçi Doğrulandı)** |
 | **Rockstar RAGE v8 (RPF8)** | `RPF8` + `TFIT2` + `Oodle` + `RSC8 v5 (.yldb)` + Yerel C++ VFS | Red Dead Redemption 2 (4.249 `.yldb` tablosu, orijinal `.rpf`'e 0 bayt dokunmadan) | ✅ **Tam Aktif (RPF8 + YLDB + C++ VFS)** |
-| **Unreal Engine 4 & 5** | İkili `FTextLocalizationResource (.locres v1–v3)` + `~mods/*_P.pak` | Modern UE4/UE5 hikaye, aksiyon, korku ve macera oyunları | ✅ **Aktif (Saf Python `.locres` & `_P.pak` Derleyici)** |
+| **Unreal Engine 4 & 5** | `Pak v3–v11` (`AES-256` + Açık Kaynak `Oodle`/`Zlib`) + `.locres v1–v3` + `_P.pak` | *Mafia: The Old Country* dahil yüzlerce UE4/UE5 AAA & bağımsız hikaye oyunu (orijinal `.pak`'e 0 bayt dokunmadan) | ✅ **Tam Aktif (UE5 Pak v11 + AES + Oodle + `_P.pak`)** |
 | **Capcom RE Engine** | `.pak` + `GMSG (.msg.*)` 16-Bayt Sarmal XOR UTF-16LE Tablosu | Modern hayatta kalma / korku oyunları | 🟢 **Çekirdek Hazır (`GMSG` XOR Çözücü/Şifreleyici)** |
 | **Unity / 4A / Özel Motorlar** | `Unity AssetBundles`, `4A VFS`, `UE2/UE3 .int/.upk` | *Metro*, *BioShock* tarzı hikaye klasikleri ve bağımsız oyunlar | 🔧 **Modüler Eklenti Yolu (`BasePatchEngine` Arayüzü Hazır)** |
 
@@ -176,12 +176,14 @@ ReplikAI-Studio/
 │   ├── RageRpfCli/                 # %100 açık kaynak C# RPF7 NG şifre çözücü & paketleyici (GTA V)
 │   ├── RageRpf8Cli/                # %100 açık kaynak C# RPF8 + TFIT2 + Oodle ayıklayıcı (RDR 2)
 │   ├── Rdr2VfsRedirector/          # %100 açık kaynak C++ RDR 2 fiPackfile VFS yönlendirici (version.dll)
+│   ├── OozDecompress/              # %100 açık kaynak C++ Oodle (Kraken/Mermaid/Selkie/Leviathan) çözücü
 │   └── ModsRedirector/             # Opsiyonel açık kaynak C++ dinput8 mods\ yönlendirici kaynağı
 ├── studio/
 │   ├── core/
 │   │   ├── gxt2_codec.py           # İkili 2TXG (.gxt2) okuyucu/derleyici, JOAAT hash & EFIGS font modu
-│   │   ├── yldb_codec.py           # Saf Python RDR 2 RSC8 v5 (.yldb) okuyucu & derleyici
-│   │   ├── locres_codec.py         # Saf Python Unreal Engine 4/5 .locres (v1-v3) & _P.pak derleyici
+│   │   ├── yldb_codec.py           # Saf Python RDR 2 RSC8 v5 (.yldb) yerinde okuyucu & derleyici
+│   │   ├── ue_pak_reader.py        # UE4/UE5 Pak (v3-v11) Windows BCrypt AES-256 + Ooz/Zlib okuyucu
+│   │   ├── locres_codec.py         # Saf Python Unreal Engine 4/5 .locres (v1-v3) & Pak v8/v11 _P.pak derleyici
 │   │   ├── re_msg_codec.py         # Capcom RE Engine GMSG 16-bayt sarmal XOR çözücü/şifreleyici
 │   │   ├── tag_locker.py           # ~y~, ~INPUT_*~, <C>, {0}, %s motor etiket kilidi ve onarıcı
 │   │   ├── glossary.py             # Evren özel isim kilidi ve oyun arayüzü sözlüğü
